@@ -4,48 +4,60 @@ from sqlalchemy import text
 import pandas as pd
 import numpy as np
 import io
+import os
 
 from db_utils import (
     insert_salary_register,
-    get_existing_columns,
     add_column,
     table_exists,
     create_salary_table,
     get_table_columns,
-    get_table_column_types,
-    get_employee_from_master
+    get_employee_from_master,
+    ensure_updated_at_column,
+    ensure_financial_year_index,
+    backfill_financial_year,
+    drop_table,
+    drop_column,
 )
 from db import SessionLocal
+
+# Maximum fraction of rows with an unparseable month_year before the whole upload
+# is rejected. 0 means any bad row fails the upload.
+MAX_REJECTED_ROW_FRACTION = float(os.getenv("MAX_REJECTED_ROW_FRACTION", "0.05"))
 
 app = FastAPI(title="ECL Salary Ingestion API")
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
-    "http://localhost:8080",
-    "http://127.0.0.1:8080",],
+        "http://localhost:8080",
+        "http://127.0.0.1:8080",
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 
-
 def json_safe_records(df: pd.DataFrame):
     """Convert DataFrame to JSON-safe records by replacing NaN/inf values"""
     df = df.replace([np.inf, -np.inf], np.nan)
     records = df.to_dict(orient="records")
-    
+
     for record in records:
         for key, value in list(record.items()):
-            if pd.isna(value) or value is np.nan or (isinstance(value, float) and np.isnan(value)):
+            if (
+                pd.isna(value)
+                or value is np.nan
+                or (isinstance(value, float) and np.isnan(value))
+            ):
                 record[key] = None
             elif isinstance(value, (np.integer, np.floating)):
                 if np.isnan(value) or np.isinf(value):
                     record[key] = None
                 else:
                     record[key] = value.item()
-    
+
     return records
 
 
@@ -64,6 +76,9 @@ def infer_sql_type(series, column_name: str):
 
     if col == "year":
         return "INT"
+
+    if col == "financial_year":
+        return "VARCHAR(7)"
 
     # --- DATA COLUMNS ---
     non_null = series.dropna()
@@ -103,7 +118,7 @@ async def get_employee_master_stats():
         # Get total count
         count_query = text("SELECT COUNT(*) as total FROM employee_master")
         total = session.execute(count_query).scalar()
-        
+
         # Get sample records
         sample_query = text("""
             SELECT * FROM employee_master 
@@ -112,7 +127,7 @@ async def get_employee_master_stats():
         """)
         sample_result = session.execute(sample_query)
         sample_data = [dict(row._mapping) for row in sample_result]
-        
+
         # Check for duplicates
         dup_query = text("""
             SELECT person_no, personnel_area, COUNT(*) as cnt
@@ -122,20 +137,20 @@ async def get_employee_master_stats():
         """)
         dup_result = session.execute(dup_query)
         duplicate_count = len(list(dup_result))
-        
+
         # Get unique count
         unique_query = text("""
             SELECT COUNT(DISTINCT CONCAT(person_no, '-', personnel_area)) as unique_count
             FROM employee_master
         """)
         unique_count = session.execute(unique_query).scalar()
-        
+
         return {
             "status": "success",
             "total_employees": total,
             "unique_employees": unique_count,
             "duplicates_found": duplicate_count,
-            "sample_records": sample_data
+            "sample_records": sample_data,
         }
     except Exception as e:
         raise HTTPException(500, f"Error fetching stats: {str(e)}")
@@ -158,20 +173,20 @@ async def cleanup_employee_master():
         """)
         result = session.execute(delete_query)
         session.commit()
-        
+
         deleted_count = result.rowcount
-        
+
         # Get remaining unique count
         unique_query = text("""
             SELECT COUNT(DISTINCT CONCAT(person_no, '-', personnel_area)) as unique_count
             FROM employee_master
         """)
         unique_count = session.execute(unique_query).scalar()
-        
+
         return {
             "status": "success",
             "duplicates_removed": deleted_count,
-            "unique_employees_remaining": unique_count
+            "unique_employees_remaining": unique_count,
         }
     except Exception as e:
         session.rollback()
@@ -183,7 +198,7 @@ async def cleanup_employee_master():
 # @app.post("/upload/area-master")
 # async def upload_area_master(file: UploadFile = File(...)):
 #     """Upload and sync area_master table"""
-    
+
 #     if not file.filename.lower().endswith((".xlsx", ".xls")):
 #         raise HTTPException(400, "Invalid file type. Only .xlsx or .xls allowed")
 
@@ -205,23 +220,23 @@ async def cleanup_employee_master():
 #         raise HTTPException(400, "Missing required column: personnel_area")
 
 #     records = json_safe_records(df)
-    
+
 #     session = SessionLocal()
 #     try:
 #         for record in records:
 #             columns = ", ".join([f"`{k}`" for k in record.keys()])
 #             placeholders = ", ".join([f":{k}" for k in record.keys()])
 #             update_clause = ", ".join([f"`{k}` = :{k}" for k in record.keys() if k != "area_id"])
-            
+
 #             upsert_query = text(f"""
-#                 INSERT INTO area_master ({columns}) 
+#                 INSERT INTO area_master ({columns})
 #                 VALUES ({placeholders})
 #                 ON DUPLICATE KEY UPDATE {update_clause}
 #             """)
 #             session.execute(upsert_query, record)
-        
+
 #         session.commit()
-        
+
 #         return {
 #             "status": "success",
 #             "rows_processed": len(records),
@@ -237,7 +252,7 @@ async def cleanup_employee_master():
 @app.post("/upload/salary-xlsx")
 async def upload_salary_xlsx(file: UploadFile = File(...)):
     """Upload and process salary Excel file with year-wise table segregation"""
-    
+
     if not file.filename.lower().endswith((".xlsx", ".xls")):
         raise HTTPException(400, "Invalid file type. Only .xlsx or .xls allowed")
 
@@ -248,7 +263,7 @@ async def upload_salary_xlsx(file: UploadFile = File(...)):
         raise HTTPException(400, f"Error reading Excel file: {str(e)}")
 
     original_columns = df.columns.tolist()
-    
+
     # Normalize column names
     df.columns = (
         df.columns.astype(str)
@@ -285,52 +300,56 @@ async def upload_salary_xlsx(file: UploadFile = File(...)):
         .str.replace("{", "", regex=False)
         .str.replace("}", "", regex=False)
     )
-    
-    df.columns = df.columns.str.replace(r'_+', '_', regex=True)
-    df.columns = df.columns.str.strip('_')
+
+    df.columns = df.columns.str.replace(r"_+", "_", regex=True)
+    df.columns = df.columns.str.strip("_")
 
     rename_map = {
         "name_of_employee": "employee_name",
         "basic": "basic_salary",
-        "month": "month_year"
+        "month": "month_year",
     }
     df.rename(columns=rename_map, inplace=True)
-    
+
     column_order = []
     for orig_col in original_columns:
-        normalized = (orig_col.lower().strip()
-                     .replace(" ", "_")
-                     .replace("-", "_")
-                     .replace(".", "_")
-                     .replace("(", "")
-                     .replace(")", "")
-                     .replace("/", "_")
-                     .replace("\\", "_")
-                     .replace(":", "_")
-                     .replace(";", "_")
-                     .replace(",", "_")
-                     .replace("'", "")
-                     .replace('"', "")
-                     .replace("&", "and")
-                     .replace("%", "percent")
-                     .replace("#", "num")
-                     .replace("@", "at")
-                     .replace("+", "plus")
-                     .replace("*", "")
-                     .replace("=", "")
-                     .replace("<", "")
-                     .replace(">", "")
-                     .replace("?", "")
-                     .replace("!", "")
-                     .replace("$", "")
-                     .replace("^", "")
-                     .replace("|", "_")
-                     .replace("[", "")
-                     .replace("]", "")
-                     .replace("{", "")
-                     .replace("}", ""))
+        normalized = (
+            orig_col.lower()
+            .strip()
+            .replace(" ", "_")
+            .replace("-", "_")
+            .replace(".", "_")
+            .replace("(", "")
+            .replace(")", "")
+            .replace("/", "_")
+            .replace("\\", "_")
+            .replace(":", "_")
+            .replace(";", "_")
+            .replace(",", "_")
+            .replace("'", "")
+            .replace('"', "")
+            .replace("&", "and")
+            .replace("%", "percent")
+            .replace("#", "num")
+            .replace("@", "at")
+            .replace("+", "plus")
+            .replace("*", "")
+            .replace("=", "")
+            .replace("<", "")
+            .replace(">", "")
+            .replace("?", "")
+            .replace("!", "")
+            .replace("$", "")
+            .replace("^", "")
+            .replace("|", "_")
+            .replace("[", "")
+            .replace("]", "")
+            .replace("{", "")
+            .replace("}", "")
+        )
         import re
-        normalized = re.sub(r'_+', '_', normalized).strip('_')
+
+        normalized = re.sub(r"_+", "_", normalized).strip("_")
         final_col = rename_map.get(normalized, normalized)
         column_order.append(final_col)
 
@@ -341,115 +360,202 @@ async def upload_salary_xlsx(file: UploadFile = File(...)):
 
     # Store original values before conversion for debugging
     original_month_year = df["month_year"].copy()
-    
+
     # FIXED: Better date parsing that handles multiple formats
     # Try parsing with different formats
     df["month_year"] = pd.to_datetime(df["month_year"], format="mixed", errors="coerce")
-    
+
     # If that fails, try specific format for "January 2025" style dates
     if df["month_year"].isna().any():
         # Try to parse as "Month YYYY" format
         mask = df["month_year"].isna()
         df.loc[mask, "month_year"] = pd.to_datetime(
-            original_month_year[mask], 
+            original_month_year[mask],
             format="%B %Y",  # e.g., "January 2025"
-            errors="coerce"
+            errors="coerce",
         )
-    
-    # Check if there are still invalid dates after all attempts
+
+    # Rows whose month_year could not be parsed are never dropped silently: they
+    # are collected and returned, and too many of them fail the whole upload.
     invalid_dates_mask = df["month_year"].isna()
-    if invalid_dates_mask.any():
-        # Get the ORIGINAL values (before conversion) to show what's actually in Excel
-        invalid_rows = df[invalid_dates_mask].index.tolist()[:5]  # Show first 5
-        original_values = original_month_year.iloc[invalid_rows].tolist()
-        
-        # Option 1: Drop rows with invalid dates and continue
-        print(f"Warning: Found {invalid_dates_mask.sum()} rows with invalid dates. Dropping them.")
-        df = df[~invalid_dates_mask].copy()
-        
-        # If all rows are invalid, raise error
-        if len(df) == 0:
-            raise HTTPException(
-                400, 
-                f"All rows have invalid dates. Sample original values at rows {invalid_rows}: {original_values}"
-            )
-        
-        # Option 2: Uncomment below to raise error instead of dropping
-        # raise HTTPException(
-        #     400, 
-        #     f"Invalid dates found in month_year column at rows: {invalid_rows}. Original values: {original_values}"
-        # )
-    
+    rejected_rows = [
+        {
+            "row_index": int(idx),
+            "excel_row": int(idx) + 2,  # +1 for 1-based rows, +1 for the header row
+            "column": "month_year",
+            "raw_value": None if pd.isna(raw) else str(raw),
+            "reason": "unparseable date",
+        }
+        for idx, raw in original_month_year[invalid_dates_mask].items()
+    ]
+    total_rows = len(df)
+    rejected_count = len(rejected_rows)
+    rejected_fraction = rejected_count / total_rows if total_rows else 0.0
+
+    if rejected_count and (
+        rejected_count == total_rows or rejected_fraction > MAX_REJECTED_ROW_FRACTION
+    ):
+        raise HTTPException(
+            422,
+            {
+                "status": "rejected",
+                "message": (
+                    f"{rejected_count} of {total_rows} rows ({rejected_fraction:.1%}) have an "
+                    f"unparseable month_year, above the {MAX_REJECTED_ROW_FRACTION:.1%} threshold. "
+                    "Nothing was written."
+                ),
+                "total_rows": total_rows,
+                "rejected_count": rejected_count,
+                "rejected_rows": rejected_rows,
+            },
+        )
+
+    df = df[~invalid_dates_mask].copy()
+
     df["year"] = df["month_year"].dt.year
+    # Financial year runs Apr -> Mar, e.g. Apr 2024..Mar 2025 = "2024-25".
+    # Tables are still partitioned by calendar year (see README).
+    fy_start = df["month_year"].dt.year.where(
+        df["month_year"].dt.month >= 4, df["month_year"].dt.year - 1
+    )
+    df["financial_year"] = (
+        fy_start.astype(str) + "-" + ((fy_start + 1) % 100).astype(str).str.zfill(2)
+    )
     df["month_year"] = df["month_year"].dt.strftime("%Y-%m-%d")
-    
-    if "year" not in column_order:
-        column_order.append("year")
-    
+
+    for derived in ("year", "financial_year"):
+        if derived not in column_order:
+            column_order.append(derived)
+
     df = df[column_order]
-    
-    years = df["year"].unique()
-    
+
+    years = sorted(int(y) for y in df["year"].unique())
+
     results = {}
     employees_synced = set()
-    
-    for year in years:
-        year_int = int(year)
+
+    # MySQL DDL commits implicitly and cannot be rolled back, so the upload runs in
+    # two phases: (1) all schema changes, recorded so they can be undone; (2) all
+    # row writes for every year partition plus employee_master in ONE transaction.
+    # If anything fails, the transaction is rolled back and the schema changes are
+    # reversed, leaving the database as it was before the upload.
+    created_tables = []
+    added_columns = []  # (table_name, column_name)
+    plan = []
+
+    def undo_schema_changes():
+        errors = []
+        for table_name, col in reversed(added_columns):
+            try:
+                drop_column(table_name, col)
+            except Exception as e:  # keep going; report everything
+                errors.append(str(e))
+        for table_name in reversed(created_tables):
+            try:
+                drop_table(table_name)
+            except Exception as e:
+                errors.append(str(e))
+        return errors
+
+    def fail(stage: str, year_int, exc: Exception):
+        undo_errors = undo_schema_changes()
+        detail = {
+            "status": "failed",
+            "message": f"Upload failed during {stage} for year {year_int}; no rows were written.",
+            "error": str(exc),
+        }
+        if undo_errors:
+            detail["message"] = (
+                f"Upload failed during {stage} for year {year_int}; no rows were written, "
+                "but some schema changes could not be reverted."
+            )
+            detail["schema_rollback_errors"] = undo_errors
+        raise HTTPException(500, detail)
+
+    # Phase 1: schema
+    for year_int in years:
         table_name = f"salaryregister{year_int}"
-        
         year_data = df[df["year"] == year_int].copy()
-        
         try:
             if not table_exists(table_name):
-                column_definitions = {}
-                for col in year_data.columns:
-                    column_definitions[col] = infer_sql_type(year_data[col], col)
-
-                
+                column_definitions = {
+                    col: infer_sql_type(year_data[col], col)
+                    for col in year_data.columns
+                }
                 create_salary_table(table_name, column_definitions)
+                created_tables.append(table_name)
                 results[year_int] = {
                     "table": table_name,
                     "status": "created",
-                    "rows": len(year_data)
+                    "rows": len(year_data),
                 }
             else:
-                existing_cols = get_table_columns(table_name)
-                new_cols = set(year_data.columns) - existing_cols
-                
-                if new_cols:
-                    for col in new_cols:
-                        col_type = infer_sql_type(year_data[col], col)
-                        add_column(table_name, col, col_type)
+                if ensure_updated_at_column(table_name):
+                    added_columns.append((table_name, "updated_at"))
 
-                
+                existing_cols = get_table_columns(table_name)
+                new_cols = [c for c in year_data.columns if c not in existing_cols]
+                for col in new_cols:
+                    add_column(table_name, col, infer_sql_type(year_data[col], col))
+                    added_columns.append((table_name, col))
+
+                ensure_financial_year_index(table_name)
+
                 results[year_int] = {
                     "table": table_name,
                     "status": "updated",
                     "rows": len(year_data),
-                    "new_columns": list(new_cols) if new_cols else []
+                    "new_columns": new_cols,
                 }
-            
+        except Exception as e:
+            fail("schema update", year_int, e)
+
+        plan.append((year_int, table_name, year_data))
+
+    # Phase 2: rows, all years in a single transaction
+    session = SessionLocal()
+    current_year = None
+    try:
+        for year_int, table_name, year_data in plan:
+            current_year = year_int
+            # Rows that predate the financial_year column get it filled in.
+            backfill_financial_year(session, table_name)
+
             records = json_safe_records(year_data)
-            
+
             unique_employees = set()
             for record in records:
                 emp_key = f"{record.get('person_no')}_{record.get('personnel_area')}"
                 unique_employees.add(emp_key)
                 employees_synced.add(emp_key)
-            
-            insert_salary_register(table_name, records)
-            
+
+            insert_salary_register(table_name, records, session=session)
+
             results[year_int]["unique_employees"] = len(unique_employees)
-            
-        except Exception as e:
-            raise HTTPException(500, f"Error processing year {year_int}: {str(e)}")
-    
-    return {
-        "status": "success",
+
+        session.commit()
+    except Exception as e:
+        session.rollback()
+        fail("row upsert", current_year, e)
+    finally:
+        session.close()
+
+    response = {
+        "status": "partial" if rejected_count else "success",
+        "total_rows_in_file": total_rows,
         "total_rows_processed": len(df),
+        "rejected_count": rejected_count,
+        "rejected_rows": rejected_rows,
         "employees_synced": len(employees_synced),
-        "years_processed": results
+        "years_processed": results,
     }
+    if rejected_count:
+        response["warning"] = (
+            f"{rejected_count} row(s) were NOT ingested because month_year could not be "
+            "parsed. Fix them and re-upload; re-uploading is safe (upsert)."
+        )
+    return response
+
 
 @app.get("/salary/all/{year}")
 def get_all_salary(year: int):
@@ -463,11 +569,7 @@ def get_all_salary(year: int):
         query = text(f"SELECT * FROM {table_name}")
         rows = session.execute(query).mappings().all()
 
-        return {
-            "year": year,
-            "total_records": len(rows),
-            "data": rows
-        }
+        return {"year": year, "total_records": len(rows), "data": rows}
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))

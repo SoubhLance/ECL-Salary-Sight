@@ -118,6 +118,34 @@ GET    /api/export        - Export processed data
 
 ---
 
+## 🗂️ Data Partitioning: Calendar Year vs Financial Year
+
+Salary registers cover an Indian **financial year** (April → March), but uploads are
+partitioned into `salaryregister{YEAR}` tables by **calendar year** of `month_year`.
+FY 2024-25 is therefore split across two tables:
+
+| Months              | Table                 | `financial_year` |
+|---------------------|-----------------------|------------------|
+| Apr 2024 – Dec 2024 | `salaryregister2024`  | `2024-25`        |
+| Jan 2025 – Mar 2025 | `salaryregister2025`  | `2024-25`        |
+
+Every row carries an indexed `financial_year` column (e.g. `2024-25`) alongside the
+calendar `year` column. Any FY-level query must `UNION ALL` both tables and filter on
+`financial_year`. List columns explicitly — the year tables grow their own column
+sets as files are uploaded, so `SELECT *` will not line up:
+
+```sql
+SELECT person_no, personnel_area, month_year, basic_salary FROM salaryregister2024
+WHERE financial_year = '2024-25'
+UNION ALL
+SELECT person_no, personnel_area, month_year, basic_salary FROM salaryregister2025
+WHERE financial_year = '2024-25';
+```
+
+Re-partitioning by financial year is a separate migration decision and has not been made.
+
+---
+
 ## 🚀 Getting Started
 
 ### Prerequisites
