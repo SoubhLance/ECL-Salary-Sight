@@ -1,6 +1,8 @@
+from decimal import Decimal, InvalidOperation
 from sqlalchemy import text, inspect
 from db import SessionLocal, engine
 from typing import Dict, List, Optional, Set
+import math
 
 
 def table_exists(table_name: str) -> bool:
@@ -52,32 +54,6 @@ def get_employee_from_master(person_no: str, personnel_area: str) -> Optional[Di
         return None
     finally:
         session.close()
-
-
-def get_all_employees_from_master(session=None) -> Dict:
-    """Get ALL employees from employee_master table as a lookup dictionary.
-
-    If a session is given, the read happens inside it (so it sees uncommitted
-    writes from the same upload transaction) and errors propagate to the caller.
-    """
-    if session is not None:
-        result = session.execute(text("SELECT * FROM employee_master"))
-        lookup = {}
-        for row in result:
-            row_dict = dict(row._mapping)
-            lookup[(row_dict.get("person_no"), row_dict.get("personnel_area"))] = (
-                row_dict
-            )
-        return lookup
-
-    own_session = SessionLocal()
-    try:
-        return get_all_employees_from_master(own_session)
-    except Exception as e:
-        print(f"Error fetching employees: {e}")
-        return {}
-    finally:
-        own_session.close()
 
 
 def batch_upsert_employee_master(employee_records: List[Dict], session=None) -> bool:
@@ -172,67 +148,6 @@ def batch_upsert_employee_master(employee_records: List[Dict], session=None) -> 
     finally:
         if own_session:
             session.close()
-
-
-def enrich_salary_records_with_master(records: List[Dict], session=None) -> List[Dict]:
-    """Enrich salary records with employee_master data - OPTIMIZED VERSION"""
-    if not records:
-        return []
-
-    # STEP 1: Batch upsert all employees to master
-    batch_upsert_employee_master(records, session=session)
-
-    # STEP 2: Get ALL employees from master in one call
-    employee_lookup = get_all_employees_from_master(session)
-
-    # STEP 3: Enrich records using in-memory lookup
-    enriched_records = []
-
-    for record in records:
-        person_no = record.get("person_no")
-        personnel_area = record.get("personnel_area")
-
-        if not person_no or not personnel_area:
-            enriched_records.append(record)
-            continue
-
-        employee_data = employee_lookup.get((person_no, personnel_area))
-
-        if employee_data:
-            enriched = record.copy()
-
-            master_to_salary_fields = [
-                "employee_name",
-                "designation",
-                "for_period",
-                "personnel_subarea",
-                "employee_group",
-                "employee_subgroup",
-                "pay_scale_type",
-                "pay_scale_area",
-                "pay_scale_group",
-                "pay_scale_level",
-                "bank_account_number",
-                "ifsc_code",
-                "pf_number",
-                "aadhar_no",
-                "pan_no",
-                "profit_center",
-                "cost_center",
-                "basic_pay",
-                "basic_pay_adjustment",
-            ]
-
-            for field in master_to_salary_fields:
-                if field in employee_data:
-                    if field not in enriched or enriched[field] is None:
-                        enriched[field] = employee_data[field]
-
-            enriched_records.append(enriched)
-        else:
-            enriched_records.append(record)
-
-    return enriched_records
 
 
 # Columns managed by the database itself; never written from upload data.
@@ -383,7 +298,110 @@ def backfill_financial_year(session, table_name: str):
     )
 
 
-def insert_salary_register(table_name: str, records: List[Dict], session=None):
+# Numeric identifiers: always stored as strings, never through float.
+ID_COLUMNS = {"person_no", "bank_account_number", "pf_number", "aadhar_no"}
+TWO_PLACES = Decimal("0.01")
+DECIMAL_15_2_LIMIT = Decimal("1e13")  # DECIMAL(15,2) holds 13 integer digits
+
+
+class RowRejected(Exception):
+    """A value that can't be stored as-is; the row is skipped and reported."""
+
+    def __init__(self, column: str, value, reason: str):
+        self.column = column
+        self.value = value
+        self.reason = reason
+        super().__init__(f"{column}: {reason} ({value!r})")
+
+
+def _is_blank(value) -> bool:
+    return isinstance(value, str) and not value.strip()
+
+
+def _is_int(value) -> bool:
+    # numpy ints are converted to int by json_safe_records; bool is not a number here
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _to_decimal(col: str, value) -> Decimal:
+    if _is_blank(value):
+        raise RowRejected(col, value, "blank value in a DECIMAL column")
+    if isinstance(value, bool):
+        raise RowRejected(col, value, "boolean in a DECIMAL column")
+    try:
+        number = Decimal(str(value).strip()).quantize(TWO_PLACES)
+    except InvalidOperation:
+        raise RowRejected(col, value, "non-numeric value in a DECIMAL column")
+    if not number.is_finite() or abs(number) >= DECIMAL_15_2_LIMIT:
+        raise RowRejected(col, value, "value out of range for DECIMAL(15,2)")
+    return number
+
+
+def _to_text(col: str, value) -> str:
+    if isinstance(value, str):
+        # A blank cell is stored as '' (whitespace-only counts as blank).
+        return "" if not value.strip() else value
+    if col in ID_COLUMNS:
+        if _is_int(value):
+            return str(int(value))
+        raise RowRejected(col, value, "identifier is not an integer or text")
+    if isinstance(value, bool):
+        return str(value)
+    if isinstance(value, (int, float)):
+        # A number landing in a text column (type fixed by an earlier file):
+        # keep money formatting, 2 decimals.
+        return str(_to_decimal(col, value))
+    return str(value)
+
+
+def _to_int(col: str, value) -> int:
+    if _is_int(value):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, str) and value.strip().lstrip("-").isdigit():
+        return int(value)
+    raise RowRejected(col, value, "not a whole number in an INT column")
+
+
+def convert_value(col: str, value, col_type: str):
+    """Convert one cell for a column of the given SQL type.
+
+    Raises ValueError for None/NaN (they must never reach here) and RowRejected
+    for a value that can't be stored without changing it.
+    """
+    if value is None or (isinstance(value, float) and math.isnan(value)):
+        raise ValueError(f"None/NaN reached the writer for column {col!r}")
+    col_type = col_type.upper()
+    if col in PRIMARY_KEY_COLUMNS and _is_blank(value):
+        raise RowRejected(col, value, "blank primary key value")
+    if "DECIMAL" in col_type or "NUMERIC" in col_type:
+        return _to_decimal(col, value)
+    if "INT" in col_type:  # INT, BIGINT (year; legacy tables)
+        return _to_int(col, value)
+    if "CHAR" in col_type or "TEXT" in col_type:
+        return _to_text(col, value)
+    return value  # DATE (month_year is already 'YYYY-MM-DD'), etc.
+
+
+def clean_record(record: Dict, column_types: Dict[str, str]) -> Dict:
+    """Convert every value of a record by its column's type. See convert_value."""
+    cleaned = {}
+    for col, value in record.items():
+        if col in AUDIT_COLUMNS:
+            continue
+        if col in column_types:
+            cleaned[col] = convert_value(col, value, str(column_types[col]))
+        else:
+            if value is None:
+                raise ValueError(f"None reached the writer for column {col!r}")
+            cleaned[col] = value
+    return cleaned
+
+
+def insert_salary_register(
+    table_name: str, records: List[Dict], session=None, row_indexes=None
+):
     """Upsert records into the specified salary register table.
 
     Uses INSERT ... ON DUPLICATE KEY UPDATE, updating only the columns present in
@@ -393,36 +411,41 @@ def insert_salary_register(table_name: str, records: List[Dict], session=None):
 
     If a session is given, writes join the caller's transaction and nothing is
     committed here; otherwise a private session is used and committed.
+
+    Values are converted by column type (see convert_value). A row with a value
+    that can't be stored unchanged (e.g. a blank in a DECIMAL column) is written
+    to neither table; it is returned in "rejected_rows", keyed by its entry in
+    row_indexes (default: position in records).
     """
     if not records:
-        return None
+        return {"status": "success", "rows_inserted": 0, "rejected_rows": []}
+    if row_indexes is None:
+        row_indexes = list(range(len(records)))
 
     own_session = session is None
     if own_session:
         session = SessionLocal()
     try:
-        enriched_records = enrich_salary_records_with_master(records, session=session)
         column_types = get_table_column_types(table_name)
 
-        for record in enriched_records:
-            cleaned_record = {}
-            for col, value in record.items():
-                if col in AUDIT_COLUMNS:
-                    continue
-                if value is None:
-                    cleaned_record[col] = None
-                elif col in column_types:
-                    col_type = str(column_types[col]).upper()
-                    if "BIGINT" in col_type or "INT" in col_type:
-                        try:
-                            cleaned_record[col] = int(value) if value else None
-                        except (ValueError, TypeError):
-                            cleaned_record[col] = None
-                    else:
-                        cleaned_record[col] = value
-                else:
-                    cleaned_record[col] = value
+        cleaned_records = []
+        rejected_rows = []
+        for row_index, record in zip(row_indexes, records):
+            try:
+                cleaned_records.append(clean_record(record, column_types))
+            except RowRejected as r:
+                rejected_rows.append(
+                    {
+                        "row_index": int(row_index),
+                        "column": r.column,
+                        "raw_value": str(r.value),
+                        "reason": r.reason,
+                    }
+                )
 
+        batch_upsert_employee_master(cleaned_records, session=session)
+
+        for cleaned_record in cleaned_records:
             keys = list(cleaned_record.keys())
             columns = ", ".join([f"`{k}`" for k in keys])
             placeholders = ", ".join([f":{k}" for k in keys])
@@ -442,7 +465,11 @@ def insert_salary_register(table_name: str, records: List[Dict], session=None):
 
         if own_session:
             session.commit()
-        return {"status": "success", "rows_inserted": len(enriched_records)}
+        return {
+            "status": "success",
+            "rows_inserted": len(cleaned_records),
+            "rejected_rows": rejected_rows,
+        }
     except Exception as e:
         if own_session:
             session.rollback()
@@ -472,7 +499,8 @@ __all__ = [
     "insert_salary_register",
     "get_existing_columns",
     "get_employee_from_master",
-    "get_all_employees_from_master",
     "batch_upsert_employee_master",
-    "enrich_salary_records_with_master",
+    "clean_record",
+    "convert_value",
+    "RowRejected",
 ]

@@ -6,7 +6,7 @@ import {
   DialogTitle,
   DialogTrigger,
 } from "@/components/ui/dialog";
-import { Upload, FileSpreadsheet, CheckCircle2, AlertCircle, Sparkles } from "lucide-react";
+import { Upload, FileSpreadsheet, CheckCircle2, AlertCircle, AlertTriangle, Sparkles } from "lucide-react";
 import { MultiStepLoader } from "@/components/ui/multi-step-loader";
 import { toast } from "sonner";
 import { uploadSalary } from "@/lib/salaryApi";
@@ -25,11 +25,14 @@ const UploadDataModal = () => {
   const [isLoading, setIsLoading] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [uploadComplete, setUploadComplete] = useState(false);
+  // "partial" = some rows were rejected and NOT saved; never shown as success.
+  const [uploadOutcome, setUploadOutcome] = useState<"success" | "partial">("success");
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [uploadStats, setUploadStats] = useState({
     totalRows: 0,
     employees: 0,
     years: [] as string[],
+    rejected: 0,
   });
 
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -37,7 +40,8 @@ const UploadDataModal = () => {
   const resetState = useCallback(() => {
     setSelectedFile(null);
     setUploadComplete(false);
-    setUploadStats({ totalRows: 0, employees: 0, years: [] });
+    setUploadOutcome("success");
+    setUploadStats({ totalRows: 0, employees: 0, years: [], rejected: 0 });
   }, []);
 
   const validateFile = (file: File): { valid: boolean; error?: string } => {
@@ -77,11 +81,20 @@ const UploadDataModal = () => {
 
       console.log("✅ Backend response:", result);
 
+      // Branch on the body's status, not on response.ok / the HTTP code:
+      // a partial upload is HTTP 207, which is still "ok".
+      const status = result?.status;
+      if (status !== "success" && status !== "partial") {
+        throw new Error(`Unexpected upload status: ${String(status)}`);
+      }
+
       const totalRows = result?.total_rows_processed ?? 0;
       const employees = result?.employees_synced ?? 0;
       const years = Object.keys(result?.years_processed ?? {});
+      const rejected = result?.rejected_count ?? 0;
 
-      setUploadStats({ totalRows, employees, years });
+      setUploadStats({ totalRows, employees, years, rejected });
+      setUploadOutcome(status);
 
       // Smooth transition
       await new Promise((r) => setTimeout(r, 1200));
@@ -89,6 +102,15 @@ const UploadDataModal = () => {
       setIsLoading(false);
       setUploadComplete(true);
       setIsOpen(true);
+
+      if (status === "partial") {
+        toast.warning("Upload Incomplete", {
+          description: `${rejected} row${rejected !== 1 ? 's were' : ' was'} rejected and NOT saved • ${totalRows} rows processed. Fix the rejected rows and re-upload.`,
+          duration: 20000,
+        });
+        // No auto close: the user has to see that rows are missing.
+        return;
+      }
 
       toast.success("Upload Successful!", {
         description: `Synced ${employees} employee${employees !== 1 ? 's' : ''} across ${years.length} year${years.length !== 1 ? 's' : ''} (${years.join(", ")}) • ${totalRows} total rows processed`,
@@ -175,7 +197,14 @@ const UploadDataModal = () => {
         <DialogContent className="sm:max-w-lg">
           <DialogHeader className="space-y-3 pb-4">
             <DialogTitle className="flex items-center gap-2.5 text-xl">
-              {uploadComplete ? (
+              {uploadComplete && uploadOutcome === "partial" ? (
+                <>
+                  <div className="p-2 bg-amber-100 dark:bg-amber-900/30 rounded-lg">
+                    <AlertTriangle className="w-5 h-5 text-amber-600 dark:text-amber-400" />
+                  </div>
+                  Upload Incomplete
+                </>
+              ) : uploadComplete ? (
                 <>
                   <div className="p-2 bg-green-100 dark:bg-green-900/30 rounded-lg">
                     <CheckCircle2 className="w-5 h-5 text-green-600 dark:text-green-400" />
@@ -200,17 +229,32 @@ const UploadDataModal = () => {
 
           {uploadComplete ? (
             <div className="py-6 space-y-6">
-              <div className="text-center">
-                <div className="w-20 h-20 mx-auto mb-4 bg-gradient-to-br from-green-400 to-green-600 rounded-full flex items-center justify-center animate-in zoom-in duration-500">
-                  <CheckCircle2 className="w-10 h-10 text-white" />
+              {uploadOutcome === "partial" ? (
+                <div className="text-center">
+                  <div className="w-20 h-20 mx-auto mb-4 bg-gradient-to-br from-amber-400 to-amber-600 rounded-full flex items-center justify-center animate-in zoom-in duration-500">
+                    <AlertTriangle className="w-10 h-10 text-white" />
+                  </div>
+                  <h3 className="text-xl font-semibold mb-2">
+                    {uploadStats.rejected.toLocaleString()} row{uploadStats.rejected !== 1 ? "s" : ""} rejected
+                  </h3>
+                  <p className="text-sm text-muted-foreground">
+                    The rejected rows were NOT saved. The other rows were saved. Fix the
+                    rejected rows and re-upload the file; re-uploading is safe.
+                  </p>
                 </div>
-                <h3 className="text-xl font-semibold mb-2">
-                  Successfully Uploaded!
-                </h3>
-                <p className="text-sm text-muted-foreground">
-                  Your salary data has been processed and saved to the database
-                </p>
-              </div>
+              ) : (
+                <div className="text-center">
+                  <div className="w-20 h-20 mx-auto mb-4 bg-gradient-to-br from-green-400 to-green-600 rounded-full flex items-center justify-center animate-in zoom-in duration-500">
+                    <CheckCircle2 className="w-10 h-10 text-white" />
+                  </div>
+                  <h3 className="text-xl font-semibold mb-2">
+                    Successfully Uploaded!
+                  </h3>
+                  <p className="text-sm text-muted-foreground">
+                    Your salary data has been processed and saved to the database
+                  </p>
+                </div>
+              )}
 
               <div className="bg-gradient-to-br from-primary/5 to-primary/10 rounded-xl p-5 space-y-4 border border-primary/20">
                 <div className="flex items-center gap-2 mb-3">
@@ -228,6 +272,17 @@ const UploadDataModal = () => {
                     </span>
                   </div>
                   
+                  {uploadOutcome === "partial" && (
+                    <div className="flex justify-between items-center p-3 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/50 rounded-lg">
+                      <span className="text-sm font-medium text-amber-800 dark:text-amber-300">
+                        Rejected Rows (not saved)
+                      </span>
+                      <span className="text-lg font-bold text-amber-700 dark:text-amber-300">
+                        {uploadStats.rejected.toLocaleString()}
+                      </span>
+                    </div>
+                  )}
+
                   <div className="flex justify-between items-center p-3 bg-background/80 rounded-lg">
                     <span className="text-sm font-medium text-muted-foreground">
                       Employees Synced

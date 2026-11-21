@@ -10,5 +10,6 @@ DATABASE_URL = (
     f"@{os.getenv('DB_HOST')}:{os.getenv('DB_PORT')}/{os.getenv('DB_NAME')}"
 )
 
-engine = create_engine(DATABASE_URL, echo=False)
+# hide_parameters: DB error messages must not carry row values (PII).
+engine = create_engine(DATABASE_URL, echo=False, hide_parameters=True)
 SessionLocal = sessionmaker(bind=engine)

@@ -5,6 +5,7 @@ import pandas as pd
 import numpy as np
 import io
 import os
+import re
 
 from db_utils import (
     insert_salary_register,
@@ -18,6 +19,7 @@ from db_utils import (
     backfill_financial_year,
     drop_table,
     drop_column,
+    ID_COLUMNS,
 )
 from db import SessionLocal
 
@@ -39,26 +41,49 @@ app.add_middleware(
 )
 
 
+def exceeds_rejection_limit(rejected: int, total: int) -> bool:
+    return bool(rejected) and (
+        rejected == total or rejected / total > MAX_REJECTED_ROW_FRACTION
+    )
+
+
 def json_safe_records(df: pd.DataFrame):
-    """Convert DataFrame to JSON-safe records by replacing NaN/inf values"""
-    df = df.replace([np.inf, -np.inf], np.nan)
+    """Convert a DataFrame to records of plain Python values.
+
+    Blank cells are '' and stay ''. NaN/None/inf must never get here (the file is
+    read with keep_default_na=False); if one does, fail loudly instead of turning
+    it into NULL.
+    """
+    if not df.columns.is_unique:
+        raise ValueError("Duplicate column labels; to_dict would silently drop one")
     records = df.to_dict(orient="records")
 
     for record in records:
         for key, value in list(record.items()):
-            if (
-                pd.isna(value)
-                or value is np.nan
-                or (isinstance(value, float) and np.isnan(value))
+            if value is None or (
+                isinstance(value, (float, np.floating)) and not np.isfinite(value)
             ):
-                record[key] = None
-            elif isinstance(value, (np.integer, np.floating)):
-                if np.isnan(value) or np.isinf(value):
-                    record[key] = None
-                else:
-                    record[key] = value.item()
+                raise ValueError(
+                    f"Missing/non-finite value in column {key!r}: {value!r}"
+                )
+            if isinstance(value, (np.integer, np.floating, np.bool_)):
+                record[key] = value.item()
 
     return records
+
+
+# Type for a column that is blank in every row of the file that creates it.
+ALL_BLANK_COLUMN_TYPE = "VARCHAR(255)"
+
+
+def is_blank(value) -> bool:
+    return isinstance(value, str) and not value.strip()
+
+
+def is_number(value) -> bool:
+    return isinstance(value, (int, float, np.integer, np.floating)) and not isinstance(
+        value, (bool, np.bool_)
+    )
 
 
 def infer_sql_type(series, column_name: str):
@@ -80,19 +105,131 @@ def infer_sql_type(series, column_name: str):
     if col == "financial_year":
         return "VARCHAR(7)"
 
+    if col in ID_COLUMNS:
+        return "VARCHAR(100)"
+
     # --- DATA COLUMNS ---
-    non_null = series.dropna()
+    # Decided from the cell values, not the pandas dtype: the file is read with
+    # dtype=object, so each value keeps the type Excel gave it.
+    values = [v for v in series.tolist() if not is_blank(v)]
 
-    if len(non_null) == 0:
-        return "TEXT"
+    if len(values) == 0:
+        return ALL_BLANK_COLUMN_TYPE
 
-    if pd.api.types.is_integer_dtype(series):
-        return "BIGINT"
-
-    if pd.api.types.is_float_dtype(series):
+    # Every numeric column is money/days: DECIMAL, whether the cells are int or float.
+    if all(is_number(v) for v in values):
         return "DECIMAL(15,2)"
 
     return "TEXT"
+
+
+RENAME_MAP = {
+    "name_of_employee": "employee_name",
+    "basic": "basic_salary",
+    "month": "month_year",
+}
+
+
+def normalize_header(raw: str) -> str:
+    normalized = (
+        raw.lower()
+        .strip()
+        .replace(" ", "_")
+        .replace("-", "_")
+        .replace(".", "_")
+        .replace("(", "")
+        .replace(")", "")
+        .replace("/", "_")
+        .replace("\\", "_")
+        .replace(":", "_")
+        .replace(";", "_")
+        .replace(",", "_")
+        .replace("'", "")
+        .replace('"', "")
+        .replace("&", "and")
+        .replace("%", "percent")
+        .replace("#", "num")
+        .replace("@", "at")
+        .replace("+", "plus")
+        .replace("*", "")
+        .replace("=", "")
+        .replace("<", "")
+        .replace(">", "")
+        .replace("?", "")
+        .replace("!", "")
+        .replace("$", "")
+        .replace("^", "")
+        .replace("|", "_")
+        .replace("[", "")
+        .replace("]", "")
+        .replace("{", "")
+        .replace("}", "")
+    )
+    normalized = re.sub(r"_+", "_", normalized).strip("_")
+    return RENAME_MAP.get(normalized, normalized)
+
+
+class HeaderCollisionError(ValueError):
+    def __init__(self, collisions):
+        self.collisions = collisions
+        super().__init__(
+            "Different raw headers normalize to the same column name: "
+            + "; ".join(
+                f"{c['column']!r} <- " + ", ".join(repr(r) for r in c["raw_headers"])
+                for c in collisions
+            )
+        )
+
+
+def build_column_names(raw_headers):
+    """Map raw Excel headers to column names, by position.
+
+    A raw header that repeats keeps its name on the first occurrence and gets
+    _2, _3, ... on later ones (CF Others Arr -> cf_others_arr, cf_others_arr_2).
+    Two DIFFERENT raw headers that normalize to the same name are an error: we
+    can't tell which one the column should be, so nothing is auto-resolved.
+    A blank header becomes unnamed_<position>.
+    """
+    names = []
+    raw_by_name = {}  # final name -> raw headers that produced it
+    occurrences = {}  # raw header -> times seen so far
+    for position, raw in enumerate(raw_headers):
+        raw_str = "" if raw is None else str(raw)
+        base = normalize_header(raw_str)
+        if not base:
+            name = f"unnamed_{position}"
+        else:
+            occurrences[raw_str] = occurrences.get(raw_str, 0) + 1
+            n = occurrences[raw_str]
+            name = base if n == 1 else f"{base}_{n}"
+        raw_by_name.setdefault(name, []).append(raw_str)
+        names.append(name)
+
+    collisions = [
+        {"column": name, "raw_headers": raws}
+        for name, raws in raw_by_name.items()
+        if len(raws) > 1
+    ]
+    if collisions:
+        raise HeaderCollisionError(collisions)
+    return names
+
+
+def read_salary_excel(file_bytes: bytes) -> pd.DataFrame:
+    """Read the first sheet with every cell as Excel gave it.
+
+    keep_default_na=False: a blank cell is '' (not NaN).
+    dtype=object: no pandas type coercion, so text like '03' stays '03', ints stay
+    ints and a blank in a numeric column can't turn the column into float.
+    header=None: the raw header row is read by position, so a repeated header is
+    not renamed to 'X.1' by pandas.
+    """
+    raw = pd.read_excel(
+        io.BytesIO(file_bytes), header=None, dtype=object, keep_default_na=False
+    )
+    df = raw.iloc[1:].reset_index(drop=True)
+    df.columns = build_column_names(raw.iloc[0].tolist())
+    return df
 
 
 @app.get("/")
@@ -250,7 +387,7 @@ async def cleanup_employee_master():
 
 
 @app.post("/upload/salary-xlsx")
-async def upload_salary_xlsx(file: UploadFile = File(...)):
+async def upload_salary_xlsx(http_response: Response, file: UploadFile = File(...)):
     """Upload and process salary Excel file with year-wise table segregation"""
 
     if not file.filename.lower().endswith((".xlsx", ".xls")):
@@ -258,100 +395,20 @@ async def upload_salary_xlsx(file: UploadFile = File(...)):
 
     try:
         file_bytes = await file.read()
-        df = pd.read_excel(io.BytesIO(file_bytes))
+        df = read_salary_excel(file_bytes)
+    except HeaderCollisionError as e:
+        raise HTTPException(
+            400,
+            {
+                "status": "rejected",
+                "message": f"{e} Rename one of them in the file and re-upload.",
+                "header_collisions": e.collisions,
+            },
+        )
     except Exception as e:
         raise HTTPException(400, f"Error reading Excel file: {str(e)}")
 
-    original_columns = df.columns.tolist()
-
-    # Normalize column names
-    df.columns = (
-        df.columns.astype(str)
-        .str.lower()
-        .str.strip()
-        .str.replace(" ", "_", regex=False)
-        .str.replace("-", "_", regex=False)
-        .str.replace(".", "_", regex=False)
-        .str.replace("(", "", regex=False)
-        .str.replace(")", "", regex=False)
-        .str.replace("/", "_", regex=False)
-        .str.replace("\\", "_", regex=False)
-        .str.replace(":", "_", regex=False)
-        .str.replace(";", "_", regex=False)
-        .str.replace(",", "_", regex=False)
-        .str.replace("'", "", regex=False)
-        .str.replace('"', "", regex=False)
-        .str.replace("&", "and", regex=False)
-        .str.replace("%", "percent", regex=False)
-        .str.replace("#", "num", regex=False)
-        .str.replace("@", "at", regex=False)
-        .str.replace("+", "plus", regex=False)
-        .str.replace("*", "", regex=False)
-        .str.replace("=", "", regex=False)
-        .str.replace("<", "", regex=False)
-        .str.replace(">", "", regex=False)
-        .str.replace("?", "", regex=False)
-        .str.replace("!", "", regex=False)
-        .str.replace("$", "", regex=False)
-        .str.replace("^", "", regex=False)
-        .str.replace("|", "_", regex=False)
-        .str.replace("[", "", regex=False)
-        .str.replace("]", "", regex=False)
-        .str.replace("{", "", regex=False)
-        .str.replace("}", "", regex=False)
-    )
-
-    df.columns = df.columns.str.replace(r"_+", "_", regex=True)
-    df.columns = df.columns.str.strip("_")
-
-    rename_map = {
-        "name_of_employee": "employee_name",
-        "basic": "basic_salary",
-        "month": "month_year",
-    }
-    df.rename(columns=rename_map, inplace=True)
-
-    column_order = []
-    for orig_col in original_columns:
-        normalized = (
-            orig_col.lower()
-            .strip()
-            .replace(" ", "_")
-            .replace("-", "_")
-            .replace(".", "_")
-            .replace("(", "")
-            .replace(")", "")
-            .replace("/", "_")
-            .replace("\\", "_")
-            .replace(":", "_")
-            .replace(";", "_")
-            .replace(",", "_")
-            .replace("'", "")
-            .replace('"', "")
-            .replace("&", "and")
-            .replace("%", "percent")
-            .replace("#", "num")
-            .replace("@", "at")
-            .replace("+", "plus")
-            .replace("*", "")
-            .replace("=", "")
-            .replace("<", "")
-            .replace(">", "")
-            .replace("?", "")
-            .replace("!", "")
-            .replace("$", "")
-            .replace("^", "")
-            .replace("|", "_")
-            .replace("[", "")
-            .replace("]", "")
-            .replace("{", "")
-            .replace("}", "")
-        )
-        import re
-
-        normalized = re.sub(r"_+", "_", normalized).strip("_")
-        final_col = rename_map.get(normalized, normalized)
-        column_order.append(final_col)
+    column_order = df.columns.tolist()
 
     required = {"person_no", "month_year", "personnel_area"}
     if not required.issubset(df.columns):
@@ -392,9 +449,7 @@ async def upload_salary_xlsx(file: UploadFile = File(...)):
     rejected_count = len(rejected_rows)
     rejected_fraction = rejected_count / total_rows if total_rows else 0.0
 
-    if rejected_count and (
-        rejected_count == total_rows or rejected_fraction > MAX_REJECTED_ROW_FRACTION
-    ):
+    if exceeds_rejection_limit(rejected_count, total_rows):
         raise HTTPException(
             422,
             {
@@ -428,6 +483,20 @@ async def upload_salary_xlsx(file: UploadFile = File(...)):
             column_order.append(derived)
 
     df = df[column_order]
+
+    # Blanks are '' by construction; a NaN/None here means something upstream
+    # changed. Fail before any schema change rather than store NULLs.
+    nan_cells = df.isna().sum()
+    nan_cells = nan_cells[nan_cells > 0]
+    if len(nan_cells):
+        raise HTTPException(
+            500,
+            {
+                "status": "failed",
+                "message": "NaN/None values found before insert; nothing was written.",
+                "nan_cells_by_column": {c: int(n) for c, n in nan_cells.items()},
+            },
+        )
 
     years = sorted(int(y) for y in df["year"].unique())
 
@@ -515,6 +584,8 @@ async def upload_salary_xlsx(file: UploadFile = File(...)):
     # Phase 2: rows, all years in a single transaction
     session = SessionLocal()
     current_year = None
+    value_rejected_rows = []  # rows with a value that can't be stored (e.g. blank money)
+    too_many_rejected = False
     try:
         for year_int, table_name, year_data in plan:
             current_year = year_int
@@ -523,27 +594,65 @@ async def upload_salary_xlsx(file: UploadFile = File(...)):
 
             records = json_safe_records(year_data)
 
+            outcome = insert_salary_register(
+                table_name,
+                records,
+                session=session,
+                row_indexes=year_data.index.tolist(),
+            )
+            rejected_here = {r["row_index"] for r in outcome["rejected_rows"]}
+            for r in outcome["rejected_rows"]:
+                r["excel_row"] = r["row_index"] + 2
+                value_rejected_rows.append(r)
+
             unique_employees = set()
-            for record in records:
+            for idx, record in zip(year_data.index, records):
+                if idx in rejected_here:
+                    continue
                 emp_key = f"{record.get('person_no')}_{record.get('personnel_area')}"
                 unique_employees.add(emp_key)
                 employees_synced.add(emp_key)
 
-            insert_salary_register(table_name, records, session=session)
-
+            results[year_int]["rows"] = outcome["rows_inserted"]
+            results[year_int]["rejected_rows"] = len(rejected_here)
             results[year_int]["unique_employees"] = len(unique_employees)
 
-        session.commit()
+        too_many_rejected = exceeds_rejection_limit(
+            rejected_count + len(value_rejected_rows), total_rows
+        )
+        if too_many_rejected:
+            session.rollback()
+        else:
+            session.commit()
     except Exception as e:
         session.rollback()
         fail("row upsert", current_year, e)
     finally:
         session.close()
 
+    rejected_rows.extend(value_rejected_rows)
+    rejected_count = len(rejected_rows)
+
+    if too_many_rejected:
+        undo_errors = undo_schema_changes()
+        detail = {
+            "status": "rejected",
+            "message": (
+                f"{rejected_count} of {total_rows} rows were rejected, above the "
+                f"{MAX_REJECTED_ROW_FRACTION:.1%} threshold. Nothing was written."
+            ),
+            "total_rows": total_rows,
+            "rejected_count": rejected_count,
+            "rejected_rows": rejected_rows,
+        }
+        if undo_errors:
+            detail["schema_rollback_errors"] = undo_errors
+        raise HTTPException(422, detail)
+
     response = {
         "status": "partial" if rejected_count else "success",
         "total_rows_in_file": total_rows,
-        "total_rows_processed": len(df),
+        "total_rows_processed": len(df) - len(value_rejected_rows),
         "rejected_count": rejected_count,
         "rejected_rows": rejected_rows,
         "employees_synced": len(employees_synced),
@@ -551,9 +660,11 @@ async def upload_salary_xlsx(file: UploadFile = File(...)):
     }
     if rejected_count:
         response["warning"] = (
-            f"{rejected_count} row(s) were NOT ingested because month_year could not be "
-            "parsed. Fix them and re-upload; re-uploading is safe (upsert)."
+            f"{rejected_count} row(s) were NOT ingested (see rejected_rows for the reason "
+            "per row). Fix them and re-upload; re-uploading is safe (upsert)."
         )
+        # 207 so a partial ingest is never a plain 200 success.
+        http_response.status_code = 207
     return response
 
 
