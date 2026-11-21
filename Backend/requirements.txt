@@ -1,8 +1,10 @@
-fastapi
-uvicorn
-pandas
-openpyxl
-python-multipart
-python-dotenv
-sqlalchemy
-pymysql
+# Python 3.12. SQLAlchemy installed pure-Python if Windows Smart App Control blocks its C extensions.
+fastapi==0.165.0
+uvicorn==0.54.0
+pandas==3.1.1
+numpy==2.5.5
+openpyxl==3.1.5
+python-multipart==0.0.34
+python-dotenv==1.2.4
+sqlalchemy==2.0.51
+pymysql==1.2.4
