@@ -169,6 +169,17 @@ def normalize_header(raw: str) -> str:
     return RENAME_MAP.get(normalized, normalized)
 
 
+# Exact raw header -> column name. Checked before normalization and before the
+# positional duplicate rule, so the mapping never depends on column order.
+# ee_pf_cont_arr_alt appears only in Jun-24, Dec-24, Feb-25. It contains
+# entries/reversals that offset ee_pf_cont_arr (e.g. 3705 / -3705). Total PF
+# arrear = ee_pf_cont_arr + ee_pf_cont_arr_alt. Pending mentor confirmation.
+HEADER_OVERRIDES = {
+    "EE PF Cont Arr": "ee_pf_cont_arr",
+    "Ee PF cont Arr": "ee_pf_cont_arr_alt",
+}
+
+
 class HeaderCollisionError(ValueError):
     def __init__(self, collisions):
         self.collisions = collisions
@@ -188,14 +199,15 @@ def build_column_names(raw_headers):
     _2, _3, ... on later ones (CF Others Arr -> cf_others_arr, cf_others_arr_2).
     Two DIFFERENT raw headers that normalize to the same name are an error: we
     can't tell which one the column should be, so nothing is auto-resolved.
-    A blank header becomes unnamed_<position>.
+    A blank header becomes unnamed_<position>. An exact match in
+    HEADER_OVERRIDES takes its name from there instead of normalization.
     """
     names = []
     raw_by_name = {}  # final name -> raw headers that produced it
     occurrences = {}  # raw header -> times seen so far
     for position, raw in enumerate(raw_headers):
         raw_str = "" if raw is None else str(raw)
-        base = normalize_header(raw_str)
+        base = HEADER_OVERRIDES.get(raw_str) or normalize_header(raw_str)
         if not base:
             name = f"unnamed_{position}"
         else:
