@@ -347,10 +347,15 @@ def _to_text(col: str, value) -> str:
         raise RowRejected(col, value, "identifier is not an integer or text")
     if isinstance(value, bool):
         return str(value)
-    if isinstance(value, (int, float)):
-        # A number landing in a text column (type fixed by an earlier file):
-        # keep money formatting, 2 decimals.
-        return str(_to_decimal(col, value))
+    if _is_int(value):
+        # A number landing in a text column is stored as written: 3 -> "3",
+        # 202501 -> "202501". No 2-decimal reformatting.
+        return str(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"Non-finite value reached the writer for column {col!r}")
+        # repr is the shortest round-trip form: 12.5 -> "12.5", 107278.95 -> "107278.95"
+        return repr(value)
     return str(value)
 
 
