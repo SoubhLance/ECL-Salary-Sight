@@ -301,6 +301,7 @@ def backfill_financial_year(session, table_name: str):
 # Numeric identifiers: always stored as strings, never through float.
 ID_COLUMNS = {"person_no", "bank_account_number", "pf_number", "aadhar_no"}
 TWO_PLACES = Decimal("0.01")
+UPSERT_CHUNK_ROWS = 1000  # rows per executemany call in insert_salary_register
 DECIMAL_15_2_LIMIT = Decimal("1e13")  # DECIMAL(15,2) holds 13 integer digits
 
 
@@ -450,8 +451,14 @@ def insert_salary_register(
 
         batch_upsert_employee_master(cleaned_records, session=session)
 
+        # One statement per column set (every record of a file has the same
+        # columns, so normally one), executed with a list of records: SQLAlchemy
+        # hands it to cursor.executemany and pymysql sends a multi-row INSERT.
+        by_columns = {}
         for cleaned_record in cleaned_records:
-            keys = list(cleaned_record.keys())
+            by_columns.setdefault(tuple(cleaned_record), []).append(cleaned_record)
+
+        for keys, rows in by_columns.items():
             columns = ", ".join([f"`{k}`" for k in keys])
             placeholders = ", ".join([f":{k}" for k in keys])
             # Row-alias form (MySQL 8.0.19+). VALUES(col) is deprecated in MySQL
@@ -466,7 +473,8 @@ def insert_salary_register(
                 INSERT INTO `{table_name}` ({columns}) VALUES ({placeholders}) AS new
                 ON DUPLICATE KEY UPDATE {update_clause}
             """)
-            session.execute(upsert_query, cleaned_record)
+            for start in range(0, len(rows), UPSERT_CHUNK_ROWS):
+                session.execute(upsert_query, rows[start : start + UPSERT_CHUNK_ROWS])
 
         if own_session:
             session.commit()
