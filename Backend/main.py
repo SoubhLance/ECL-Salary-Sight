@@ -22,12 +22,14 @@ from db_utils import (
     ID_COLUMNS,
 )
 from db import SessionLocal
+from dashboard import router as dashboard_router
 
 # Maximum fraction of rows with an unparseable month_year before the whole upload
 # is rejected. 0 means any bad row fails the upload.
 MAX_REJECTED_ROW_FRACTION = float(os.getenv("MAX_REJECTED_ROW_FRACTION", "0.05"))
 
 app = FastAPI(title="ECL Salary Ingestion API")
+app.include_router(dashboard_router)
 
 app.add_middleware(
     CORSMiddleware,
