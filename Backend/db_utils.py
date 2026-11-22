@@ -80,9 +80,9 @@ def batch_upsert_employee_master(employee_records: List[Dict], session=None) -> 
             "month_year",
             "for_period",
             "personnel_area",
-            "personnel_subarea",
+            "personnel_sub_area",
             "employee_group",
-            "employee_subgroup",
+            "employee_sub_group",
             "pay_scale_type",
             "pay_scale_area",
             "pay_scale_group",
@@ -94,8 +94,6 @@ def batch_upsert_employee_master(employee_records: List[Dict], session=None) -> 
             "pan_no",
             "profit_center",
             "cost_center",
-            "basic_pay",
-            "basic_pay_adjustment",
         ]
 
         by_columns = {}

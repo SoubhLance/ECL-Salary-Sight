@@ -19,10 +19,10 @@ CREATE TABLE IF NOT EXISTS employee_master (
     for_period             TEXT,
 
     personnel_area         VARCHAR(100) NOT NULL,
-    personnel_subarea      TEXT,
+    personnel_sub_area     TEXT,
 
     employee_group         TEXT,
-    employee_subgroup      TEXT,
+    employee_sub_group     TEXT,
 
     pay_scale_type         TEXT,
     pay_scale_area         TEXT,
@@ -37,9 +37,6 @@ CREATE TABLE IF NOT EXISTS employee_master (
 
     profit_center          TEXT,
     cost_center            TEXT,
-
-    basic_pay              DECIMAL(15,2),
-    basic_pay_adjustment   DECIMAL(15,2),
 
     created_at             TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at             TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,

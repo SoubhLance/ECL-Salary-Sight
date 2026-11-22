@@ -307,43 +307,6 @@ async def get_employee_master_stats():
         session.close()
 
 
-@app.post("/employee-master/cleanup")
-async def cleanup_employee_master():
-    """Remove duplicate employees, keeping only the latest record"""
-    session = SessionLocal()
-    try:
-        # Find and delete older duplicates
-        delete_query = text("""
-            DELETE t1 FROM employee_master t1
-            INNER JOIN employee_master t2 
-            WHERE t1.person_no = t2.person_no 
-            AND t1.personnel_area = t2.personnel_area
-            AND t1.month_year < t2.month_year
-        """)
-        result = session.execute(delete_query)
-        session.commit()
-
-        deleted_count = result.rowcount
-
-        # Get remaining unique count
-        unique_query = text("""
-            SELECT COUNT(DISTINCT CONCAT(person_no, '-', personnel_area)) as unique_count
-            FROM employee_master
-        """)
-        unique_count = session.execute(unique_query).scalar()
-
-        return {
-            "status": "success",
-            "duplicates_removed": deleted_count,
-            "unique_employees_remaining": unique_count,
-        }
-    except Exception as e:
-        session.rollback()
-        raise HTTPException(500, f"Error cleaning up: {str(e)}")
-    finally:
-        session.close()
-
-
 # @app.post("/upload/area-master")
 # async def upload_area_master(file: UploadFile = File(...)):
 #     """Upload and sync area_master table"""
