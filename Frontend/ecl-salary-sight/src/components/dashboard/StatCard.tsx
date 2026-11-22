@@ -1,45 +1,23 @@
 import { motion } from "framer-motion";
-import { useMemo } from "react";
+import type { LucideIcon } from "lucide-react";
 
 interface StatCardProps {
-  type: "gross" | "net" | "deductions" | "headcount";
-  rows: any[];
+  label: string;
+  value: string;
+  hint: string; // e.g. "FY 2024-25 total"
+  icon: LucideIcon;
 }
 
-const StatCard = ({ type, rows }: StatCardProps) => {
-  const value = useMemo(() => {
-    if (!rows || rows.length === 0) return "—";
-
-    switch (type) {
-      case "gross":
-        return `₹${(
-          rows.reduce((s, r) => s + Number(r.gross_salary || 0), 0) / 1e7
-        ).toFixed(2)} Cr`;
-
-      case "net":
-        return `₹${(
-          rows.reduce((s, r) => s + Number(r.net_pay || 0), 0) / 1e7
-        ).toFixed(2)} Cr`;
-
-      case "deductions":
-        return `₹${(
-          rows.reduce((s, r) => s + Number(r.total_deduction || 0), 0) / 1e7
-        ).toFixed(2)} Cr`;
-
-      case "headcount":
-        return new Set(rows.map((r) => r.person_no)).size.toString();
-
-      default:
-        return "—";
-    }
-  }, [rows, type]);
-
-  return (
-    <motion.div className="stat-card">
-      <p className="text-sm uppercase">{type}</p>
-      <p className="text-2xl font-bold">{value}</p>
-    </motion.div>
-  );
-};
+/** Displays one pre-computed value; no aggregation happens here. */
+const StatCard = ({ label, value, hint, icon: Icon }: StatCardProps) => (
+  <motion.div className="stat-card">
+    <div className="flex items-center justify-between mb-2">
+      <p className="text-sm font-medium text-muted-foreground">{label}</p>
+      <Icon className="w-4 h-4 text-muted-foreground" />
+    </div>
+    <p className="text-2xl font-bold">{value}</p>
+    <p className="text-xs text-muted-foreground mt-1">{hint}</p>
+  </motion.div>
+);
 
 export default StatCard;
