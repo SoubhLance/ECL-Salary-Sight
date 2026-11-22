@@ -59,6 +59,10 @@ def get_employee_from_master(person_no: str, personnel_area: str) -> Optional[Di
 def batch_upsert_employee_master(employee_records: List[Dict], session=None) -> bool:
     """Batch insert/update employees in employee_master table.
 
+    One row per (person_no, personnel_area); the latest month wins. Uploading an
+    older month never overwrites a newer one: every non-key column is only
+    updated when the incoming month_year >= the stored one.
+
     If a session is given, writes join the caller's transaction: nothing is
     committed here and any error is raised so the caller can roll back.
     """
@@ -94,47 +98,40 @@ def batch_upsert_employee_master(employee_records: List[Dict], session=None) -> 
             "basic_pay_adjustment",
         ]
 
+        by_columns = {}
         for emp in employee_records:
             filtered = {k: v for k, v in emp.items() if k in master_fields}
             if "person_no" not in filtered or "personnel_area" not in filtered:
                 continue
+            by_columns.setdefault(tuple(filtered), []).append(filtered)
 
-            # Check if employee exists
-            check_query = text("""
-                SELECT COUNT(*) as cnt FROM employee_master 
-                WHERE person_no = :person_no AND personnel_area = :personnel_area
+        for keys, rows in by_columns.items():
+            columns = ", ".join(f"`{k}`" for k in keys)
+            placeholders = ", ".join(f":{k}" for k in keys)
+            # Keep a newer stored month: each column takes the incoming value
+            # only if new.month_year >= the stored month_year. MySQL applies the
+            # assignments left to right and later ones see earlier results, so
+            # month_year itself must be assigned LAST.
+            newer = "new.`month_year` >= employee_master.`month_year`"
+            update_cols = [
+                k
+                for k in keys
+                if k not in ("person_no", "personnel_area", "month_year")
+            ]
+            if "month_year" in keys:
+                update_cols.append("month_year")
+                assignments = [
+                    f"`{k}` = IF({newer}, new.`{k}`, employee_master.`{k}`)"
+                    for k in update_cols
+                ]
+            else:  # no month to compare against: leave existing rows alone
+                assignments = ["`person_no` = employee_master.`person_no`"]
+            upsert_query = text(f"""
+                INSERT INTO employee_master ({columns}) VALUES ({placeholders}) AS new
+                ON DUPLICATE KEY UPDATE {", ".join(assignments)}
             """)
-            exists = session.execute(
-                check_query,
-                {
-                    "person_no": filtered["person_no"],
-                    "personnel_area": filtered["personnel_area"],
-                },
-            ).scalar()
-
-            if exists:
-                # Update existing
-                set_clause = ", ".join(
-                    [
-                        f"{k} = :{k}"
-                        for k in filtered.keys()
-                        if k not in ["person_no", "personnel_area"]
-                    ]
-                )
-                if set_clause:
-                    update_query = text(f"""
-                        UPDATE employee_master SET {set_clause}
-                        WHERE person_no = :person_no AND personnel_area = :personnel_area
-                    """)
-                    session.execute(update_query, filtered)
-            else:
-                # Insert new
-                columns = ", ".join(filtered.keys())
-                placeholders = ", ".join([f":{k}" for k in filtered.keys()])
-                insert_query = text(f"""
-                    INSERT INTO employee_master ({columns}) VALUES ({placeholders})
-                """)
-                session.execute(insert_query, filtered)
+            for start in range(0, len(rows), UPSERT_CHUNK_ROWS):
+                session.execute(upsert_query, rows[start : start + UPSERT_CHUNK_ROWS])
 
         if own_session:
             session.commit()
@@ -301,7 +298,7 @@ def backfill_financial_year(session, table_name: str):
 # Numeric identifiers: always stored as strings, never through float.
 ID_COLUMNS = {"person_no", "bank_account_number", "pf_number", "aadhar_no"}
 TWO_PLACES = Decimal("0.01")
-UPSERT_CHUNK_ROWS = 1000  # rows per executemany call in insert_salary_register
+UPSERT_CHUNK_ROWS = 1000  # rows per executemany call (salary and employee_master upserts)
 DECIMAL_15_2_LIMIT = Decimal("1e13")  # DECIMAL(15,2) holds 13 integer digits
 
 

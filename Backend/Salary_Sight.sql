@@ -6,6 +6,8 @@
 -- Re-runnable: every statement is IF NOT EXISTS; indexes are declared inside
 -- CREATE TABLE because MySQL has no CREATE INDEX IF NOT EXISTS.
 -- No separate person_no index: person_no already leads the primary key.
+-- Changing a primary key of an existing table is NOT done here: drop the
+-- table and re-run this script (then re-ingest) to migrate.
 
 -- Employee Master Table
 CREATE TABLE IF NOT EXISTS employee_master (
@@ -42,7 +44,10 @@ CREATE TABLE IF NOT EXISTS employee_master (
     created_at             TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at             TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
 
-    PRIMARY KEY (person_no, personnel_area, month_year),
+    -- One row per employee per area; month_year is the month the row was
+    -- last taken from (the latest uploaded month wins, see
+    -- batch_upsert_employee_master).
+    PRIMARY KEY (person_no, personnel_area),
     INDEX idx_personnel_area (personnel_area),
     INDEX idx_month_year (month_year)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
