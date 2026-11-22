@@ -13,7 +13,8 @@ export interface DashboardSummary {
   total_gross: number;
   total_net: number;
   total_deductions: number;
-  headcount: number;
+  headcount: number; // people with gross_salary > 0 in at least one month
+  listed: number; // everyone on any register in the FY, paid or not
   rows: number;
   months_with_data: number;
   last_upload: string | null;
@@ -23,8 +24,9 @@ export interface MonthPoint {
   month: string; // "YYYY-MM"
   label: string; // "Apr 2024"
   total_gross: number | null; // null = no data for that month (never 0)
-  avg_net_per_employee: number | null;
-  headcount: number | null;
+  avg_net_per_employee: number | null; // net / people paid (gross > 0) that month
+  headcount: number | null; // people paid that month
+  listed: number | null; // everyone on that month's register
 }
 
 export interface DashboardMonthly {

@@ -2,7 +2,7 @@ import { LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianG
 import type { MonthPoint } from "@/lib/dashboardApi";
 import { formatRupees } from "@/lib/format";
 
-/** Average net pay per employee by month, Apr -> Mar. A null month breaks the line. */
+/** Average net pay per employee paid (gross > 0) that month, Apr -> Mar. A null month breaks the line. */
 const SalaryTrendChart = ({ months }: { months: MonthPoint[] }) => {
   const data = months.map((m) => ({ label: m.label.slice(0, 3), full: m.label, avgNet: m.avg_net_per_employee }));
 
@@ -17,7 +17,10 @@ const SalaryTrendChart = ({ months }: { months: MonthPoint[] }) => {
             <YAxis tickFormatter={(v: number) => formatRupees(v, true)} width={70} tick={{ fontSize: 12 }} />
             <Tooltip
               labelFormatter={(_, p) => p?.[0]?.payload?.full ?? ""}
-              formatter={(v: number | null) => [v == null ? "No data" : formatRupees(v), "Avg net / employee"]}
+              formatter={(v: number | null) => [
+                v == null ? "No data" : formatRupees(v),
+                "Average net pay per employee paid that month",
+              ]}
             />
             {/* connectNulls={false}: the missing month shows as a gap, not as 0 */}
             <Line dataKey="avgNet" stroke="#16a34a" strokeWidth={2} dot={{ r: 3 }} connectNulls={false} />

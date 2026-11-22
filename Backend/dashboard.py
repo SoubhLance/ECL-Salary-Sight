@@ -29,6 +29,8 @@ NEEDED = (
     "total_deduction",
     "updated_at",
 )
+# A person counts as paid in a row when gross_salary > 0.
+PAID_PERSON = "CASE WHEN gross_salary > 0 THEN person_no END"
 FY_MONTHS = [4, 5, 6, 7, 8, 9, 10, 11, 12, 1, 2, 3]
 MONTH_ABBR = [
     "Jan",
@@ -134,7 +136,12 @@ def financial_years():
 
 @router.get("/summary")
 def summary(fy: str):
-    """FY totals: gross, net, total deductions, unique employees."""
+    """FY totals: gross, net, total deductions (all rows); headcount = people paid.
+
+    headcount counts people with gross_salary > 0 in at least one month; `listed`
+    counts everyone on any register in the FY (some files list people who were
+    paid nothing that month, e.g. Feb-25 has 880 rows with gross 0).
+    """
 
     def q(conn):
         tables = _year_tables(conn)
@@ -143,7 +150,8 @@ def summary(fy: str):
             conn.execute(
                 text(
                     "SELECT SUM(gross_salary) AS total_gross, SUM(net_pay) AS total_net, "
-                    "SUM(total_deduction) AS total_deductions, COUNT(DISTINCT person_no) AS headcount, "
+                    "SUM(total_deduction) AS total_deductions, "
+                    f"COUNT(DISTINCT {PAID_PERSON}) AS headcount, COUNT(DISTINCT person_no) AS listed, "
                     "COUNT(*) AS rows_, COUNT(DISTINCT month_year) AS months, MAX(updated_at) AS last_upload "
                     f"FROM ({_union(tables, NEEDED, 'WHERE financial_year = :fy')}) u"
                 ),
@@ -158,6 +166,7 @@ def summary(fy: str):
             "total_net": _money(r["total_net"]),
             "total_deductions": _money(r["total_deductions"]),
             "headcount": int(r["headcount"]),
+            "listed": int(r["listed"]),
             "rows": int(r["rows_"]),
             "months_with_data": int(r["months"]),
             "last_upload": r["last_upload"].isoformat() if r["last_upload"] else None,
@@ -170,8 +179,10 @@ def summary(fy: str):
 def monthly(fy: str):
     """12 entries Apr->Mar. A month with no data has nulls, never 0.
 
-    avg_net_per_employee = SUM(net_pay) / COUNT(DISTINCT person_no) for the month
-    (a person paid in two areas in one month counts once).
+    total_gross is over all rows. headcount and avg_net_per_employee only use rows
+    with gross_salary > 0: avg = SUM(net_pay of those rows) / COUNT(DISTINCT
+    person_no paid), so a person paid in two areas in one month counts once.
+    `listed` = everyone on that month's register.
     """
 
     def q(conn):
@@ -181,7 +192,9 @@ def monthly(fy: str):
             conn.execute(
                 text(
                     "SELECT DATE_FORMAT(month_year, '%Y-%m') AS month, SUM(gross_salary) AS total_gross, "
-                    "ROUND(SUM(net_pay) / COUNT(DISTINCT person_no), 2) AS avg_net, COUNT(DISTINCT person_no) AS headcount "
+                    "ROUND(SUM(CASE WHEN gross_salary > 0 THEN net_pay END) "
+                    f"/ NULLIF(COUNT(DISTINCT {PAID_PERSON}), 0), 2) AS avg_net, "
+                    f"COUNT(DISTINCT {PAID_PERSON}) AS headcount, COUNT(DISTINCT person_no) AS listed "
                     f"FROM ({_union(tables, NEEDED, 'WHERE financial_year = :fy')}) u GROUP BY month"
                 ),
                 {"fy": fy},
@@ -203,6 +216,7 @@ def monthly(fy: str):
                     "total_gross": _money(r["total_gross"]) if r else None,
                     "avg_net_per_employee": _money(r["avg_net"]) if r else None,
                     "headcount": int(r["headcount"]) if r else None,
+                    "listed": int(r["listed"]) if r else None,
                 }
             )
         return {

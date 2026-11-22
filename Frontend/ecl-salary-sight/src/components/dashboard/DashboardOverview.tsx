@@ -146,9 +146,9 @@ const Loaded = ({ summary, monthly }: { summary: DashboardSummary; monthly: Dash
         <StatCard label="Net Pay" value={formatCrore(summary.total_net)} hint={hint} icon={Banknote} />
         <StatCard label="Total Deductions" value={formatCrore(summary.total_deductions)} hint={hint} icon={TrendingDown} />
         <StatCard
-          label="Unique employees"
+          label="Employees paid"
           value={summary.headcount.toLocaleString("en-IN")}
-          hint={`FY ${summary.fy}, across all months`}
+          hint={`${summary.listed.toLocaleString("en-IN")} listed`}
           icon={Users}
         />
       </div>
