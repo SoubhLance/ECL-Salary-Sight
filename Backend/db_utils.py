@@ -196,7 +196,7 @@ def create_salary_table(table_name: str, column_definitions: Dict[str, str]):
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
             PRIMARY KEY (`person_no`, `personnel_area`, `month_year`){index_sql}
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+        ) ENGINE=InnoDB DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
         """
 
         session.execute(text(create_table_sql))
@@ -296,7 +296,9 @@ def backfill_financial_year(session, table_name: str):
 # Numeric identifiers: always stored as strings, never through float.
 ID_COLUMNS = {"person_no", "bank_account_number", "pf_number", "aadhar_no"}
 TWO_PLACES = Decimal("0.01")
-UPSERT_CHUNK_ROWS = 1000  # rows per executemany call (salary and employee_master upserts)
+UPSERT_CHUNK_ROWS = (
+    1000  # rows per executemany call (salary and employee_master upserts)
+)
 DECIMAL_15_2_LIMIT = Decimal("1e13")  # DECIMAL(15,2) holds 13 integer digits
 
 
