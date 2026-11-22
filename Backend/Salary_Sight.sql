@@ -1,14 +1,11 @@
--- Open XAMPP and in terminal type:
--- mysql -u root
-
--- ECL Salary Database Schema for MySQL
-
--- Create database
-CREATE DATABASE IF NOT EXISTS payroll_data
-CHARACTER SET utf8mb4 
-COLLATE utf8mb4_unicode_ci;
-
-USE payroll_data;
+-- ECL Salary Database Schema for MySQL (8.0.19+)
+--
+-- Run as the application user against the existing database, e.g.
+--   mysql -u ecl_app -p payroll_data < Salary_Sight.sql
+-- The database itself (utf8mb4 / utf8mb4_unicode_ci) is created by an admin.
+-- Re-runnable: every statement is IF NOT EXISTS; indexes are declared inside
+-- CREATE TABLE because MySQL has no CREATE INDEX IF NOT EXISTS.
+-- No separate person_no index: person_no already leads the primary key.
 
 -- Employee Master Table
 CREATE TABLE IF NOT EXISTS employee_master (
@@ -16,7 +13,7 @@ CREATE TABLE IF NOT EXISTS employee_master (
     employee_name          TEXT,
     designation            TEXT,
 
-    month_year             DATE NOT NULL,          
+    month_year             DATE NOT NULL,
     for_period             TEXT,
 
     personnel_area         VARCHAR(100) NOT NULL,
@@ -45,28 +42,22 @@ CREATE TABLE IF NOT EXISTS employee_master (
     created_at             TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at             TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
 
-    PRIMARY KEY (person_no, personnel_area, month_year)
+    PRIMARY KEY (person_no, personnel_area, month_year),
+    INDEX idx_personnel_area (personnel_area),
+    INDEX idx_month_year (month_year)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
--- Add indexes for better performance
-CREATE INDEX idx_person_no ON employee_master(person_no);
-CREATE INDEX idx_personnel_area ON employee_master(personnel_area);
-CREATE INDEX idx_month_year ON employee_master(month_year);
 
 -- Area Master Table
 CREATE TABLE IF NOT EXISTS area_master (
     area_id            INT AUTO_INCREMENT PRIMARY KEY,
-    personnel_area     TEXT NOT NULL,
+    personnel_area     VARCHAR(100) NOT NULL,
     personnel_subarea  TEXT,
     created_at         TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
-ALTER TABLE area_master
-MODIFY personnel_area VARCHAR(100) NOT NULL;
-
 
 -- Salary Register Template Table
--- Note: Year-specific tables (salaryregister2024, salaryregister2025, etc.) 
+-- Note: Year-specific tables (salaryregister2024, salaryregister2025, etc.)
 -- will be created dynamically by the application with additional columns
 CREATE TABLE IF NOT EXISTS salaryregister (
     person_no        VARCHAR(100) NOT NULL,
@@ -78,13 +69,10 @@ CREATE TABLE IF NOT EXISTS salaryregister (
 
     created_at       TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
 
-    PRIMARY KEY (person_no, personnel_area, month_year)
+    PRIMARY KEY (person_no, personnel_area, month_year),
+    INDEX idx_salary_personnel_area (personnel_area),
+    INDEX idx_salary_year (year)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
--- Add indexes for salary register
-CREATE INDEX idx_salary_person_no ON salaryregister(person_no);
-CREATE INDEX idx_salary_personnel_area ON salaryregister(personnel_area);
-CREATE INDEX idx_salary_year ON salaryregister(year);
 
 -- Verify tables created
 SHOW TABLES;

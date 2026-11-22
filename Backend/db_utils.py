@@ -454,16 +454,16 @@ def insert_salary_register(
             keys = list(cleaned_record.keys())
             columns = ", ".join([f"`{k}`" for k in keys])
             placeholders = ", ".join([f":{k}" for k in keys])
-            # VALUES(col) rather than the MySQL 8.0.19+ row-alias syntax so this
-            # also runs on MariaDB (XAMPP).
+            # Row-alias form (MySQL 8.0.19+). VALUES(col) is deprecated in MySQL
+            # and raises a warning per row. Not supported by MariaDB.
             update_cols = [k for k in keys if k not in PRIMARY_KEY_COLUMNS]
             if update_cols:
-                update_clause = ", ".join(f"`{k}` = VALUES(`{k}`)" for k in update_cols)
+                update_clause = ", ".join(f"`{k}` = new.`{k}`" for k in update_cols)
             else:
-                update_clause = "`person_no` = `person_no`"
+                update_clause = "`person_no` = new.`person_no`"
 
             upsert_query = text(f"""
-                INSERT INTO `{table_name}` ({columns}) VALUES ({placeholders})
+                INSERT INTO `{table_name}` ({columns}) VALUES ({placeholders}) AS new
                 ON DUPLICATE KEY UPDATE {update_clause}
             """)
             session.execute(upsert_query, cleaned_record)
