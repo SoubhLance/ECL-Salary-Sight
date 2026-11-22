@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useState } from "react";
-import { AlertTriangle, Banknote, Inbox, RotateCw, TrendingDown, Users, Wallet } from "lucide-react";
+import { motion } from "framer-motion";
+import { AlertTriangle, Banknote, Inbox, Info, RotateCw, TrendingDown, Users, Wallet } from "lucide-react";
 
-import StatCard from "@/components/dashboard/StatCard";
+import StatCard, { StatCardSkeleton } from "@/components/dashboard/StatCard";
+import { ChartCardSkeleton } from "@/components/dashboard/ChartCard";
 import SalaryBarChart from "@/components/dashboard/SalaryBarChart";
 import SalaryTrendChart from "@/components/dashboard/SalaryTrendChart";
+import { UPLOAD_DONE_EVENT } from "@/components/dashboard/UploadDataModal";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -17,6 +20,7 @@ import {
   type FinancialYear,
 } from "@/lib/dashboardApi";
 import { formatCrore, formatDate } from "@/lib/format";
+import { fadeUp, stagger, usePrefersReducedMotion } from "@/lib/motion";
 
 type FyState =
   | { kind: "loading" }
@@ -76,6 +80,16 @@ const DashboardOverview = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedFy, dataReload]);
 
+  // A finished upload (success or partial) changes the numbers: refetch everything.
+  useEffect(() => {
+    const onUpload = () => {
+      setFyReload((n) => n + 1);
+      setDataReload((n) => n + 1);
+    };
+    window.addEventListener(UPLOAD_DONE_EVENT, onUpload);
+    return () => window.removeEventListener(UPLOAD_DONE_EVENT, onUpload);
+  }, []);
+
   const retry = useCallback(() => {
     if (fyState.kind !== "ready") setFyReload((n) => n + 1);
     else setDataReload((n) => n + 1);
@@ -87,7 +101,8 @@ const DashboardOverview = () => {
 
   return (
     <>
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-6">
+      {/* min-h-10 = the FY select's height, so the row doesn't grow when the select appears */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-6 sm:min-h-10">
         <div className="flex items-center gap-3 flex-wrap">
           <h1 className="text-2xl font-bold">Salary Dashboard</h1>
           {selectedFy && (
@@ -137,17 +152,27 @@ const DashboardOverview = () => {
   );
 };
 
+const formatCount = (n: number) => Math.round(n).toLocaleString("en-IN");
+
 const Loaded = ({ summary, monthly }: { summary: DashboardSummary; monthly: DashboardMonthly }) => {
+  const reduced = usePrefersReducedMotion();
   const hint = `FY ${summary.fy} total`;
   return (
-    <>
+    <motion.div variants={stagger} initial={reduced ? false : "hidden"} animate="show">
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-8">
-        <StatCard label="Gross Salary" value={formatCrore(summary.total_gross)} hint={hint} icon={Wallet} />
-        <StatCard label="Net Pay" value={formatCrore(summary.total_net)} hint={hint} icon={Banknote} />
-        <StatCard label="Total Deductions" value={formatCrore(summary.total_deductions)} hint={hint} icon={TrendingDown} />
+        <StatCard label="Gross Salary" value={summary.total_gross} format={formatCrore} hint={hint} icon={Wallet} />
+        <StatCard label="Net Pay" value={summary.total_net} format={formatCrore} hint={hint} icon={Banknote} />
+        <StatCard
+          label="Total Deductions"
+          value={summary.total_deductions}
+          format={formatCrore}
+          hint={hint}
+          icon={TrendingDown}
+        />
         <StatCard
           label="Employees paid"
-          value={summary.headcount.toLocaleString("en-IN")}
+          value={summary.headcount}
+          format={formatCount}
           hint={`${summary.listed.toLocaleString("en-IN")} listed`}
           icon={Users}
         />
@@ -156,23 +181,32 @@ const Loaded = ({ summary, monthly }: { summary: DashboardSummary; monthly: Dash
         <SalaryBarChart months={monthly.months} />
         <SalaryTrendChart months={monthly.months} />
       </div>
-      {monthly.missing_months.length > 0 && (
-        <p className="text-xs text-muted-foreground mb-8">No data: {monthly.missing_months.join(", ")}</p>
-      )}
-    </>
+      <motion.p variants={fadeUp} className="flex h-5 items-center gap-1.5 text-xs text-muted-foreground mb-8">
+        {monthly.missing_months.length > 0 && (
+          <>
+            <Info className="h-3.5 w-3.5" aria-hidden="true" />
+            No data: {monthly.missing_months.join(", ")}
+          </>
+        )}
+      </motion.p>
+    </motion.div>
   );
 };
 
+/** Same frames and grid as the loaded view, so nothing shifts when data arrives. */
 const LoadingSkeleton = () => (
   <div aria-busy="true" aria-label="Loading dashboard">
     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-8">
       {[0, 1, 2, 3].map((i) => (
-        <Skeleton key={i} className="h-28 rounded-xl" />
+        <StatCardSkeleton key={i} />
       ))}
     </div>
-    <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-8">
-      <Skeleton className="h-72 rounded-xl" />
-      <Skeleton className="h-72 rounded-xl" />
+    <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-2">
+      <ChartCardSkeleton />
+      <ChartCardSkeleton />
+    </div>
+    <div className="flex h-5 items-center mb-8">
+      <Skeleton className="h-3 w-36" />
     </div>
   </div>
 );
