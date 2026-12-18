@@ -3,10 +3,28 @@ from sqlalchemy import text, inspect
 from db import SessionLocal, engine
 from typing import Dict, List, Optional, Set
 import math
+import re
+
+_TABLE_RE = re.compile(r"^salaryregister\d{4}$")
+_COLUMN_RE = re.compile(r"^[a-z0-9_]+$")
+_ALLOWED_TABLES = {"employee_master"}
+
+
+def safe_table(name: str) -> str:
+    if _TABLE_RE.match(name) or name in _ALLOWED_TABLES:
+        return name
+    raise ValueError(f"Illegal table name: {name!r}")
+
+
+def safe_column(name: str) -> str:
+    if _COLUMN_RE.match(name):
+        return name
+    raise ValueError(f"Illegal column name: {name!r}")
 
 
 def table_exists(table_name: str) -> bool:
     """Check if a table exists in the database"""
+    safe_table(table_name)
     try:
         inspector = inspect(engine)
         return table_name in inspector.get_table_names()
@@ -16,6 +34,7 @@ def table_exists(table_name: str) -> bool:
 
 def get_table_columns(table_name: str) -> Set[str]:
     """Get existing columns for a specific table"""
+    safe_table(table_name)
     try:
         inspector = inspect(engine)
         columns = inspector.get_columns(table_name)
@@ -26,6 +45,7 @@ def get_table_columns(table_name: str) -> Set[str]:
 
 def get_table_column_types(table_name: str) -> Dict[str, str]:
     """Get column names and their data types for a specific table"""
+    safe_table(table_name)
     try:
         inspector = inspect(engine)
         columns = inspector.get_columns(table_name)
@@ -104,7 +124,7 @@ def batch_upsert_employee_master(employee_records: List[Dict], session=None) -> 
             by_columns.setdefault(tuple(filtered), []).append(filtered)
 
         for keys, rows in by_columns.items():
-            columns = ", ".join(f"`{k}`" for k in keys)
+            columns = ", ".join(f"`{safe_column(k)}`" for k in keys)
             placeholders = ", ".join(f":{k}" for k in keys)
             # Keep a newer stored month: each column takes the incoming value
             # only if new.month_year >= the stored month_year. MySQL applies the
@@ -119,7 +139,7 @@ def batch_upsert_employee_master(employee_records: List[Dict], session=None) -> 
             if "month_year" in keys:
                 update_cols.append("month_year")
                 assignments = [
-                    f"`{k}` = IF({newer}, new.`{k}`, employee_master.`{k}`)"
+                    f"`{safe_column(k)}` = IF({newer}, new.`{safe_column(k)}`, employee_master.`{safe_column(k)}`)"
                     for k in update_cols
                 ]
             else:  # no month to compare against: leave existing rows alone
@@ -173,12 +193,14 @@ def create_salary_table(table_name: str, column_definitions: Dict[str, str]):
     Create a new salary register table for a specific year
     column_definitions: dict of {column_name: sql_type}
     """
+    safe_table(table_name)
     session = SessionLocal()
     try:
         cols = []
         for col_name, col_type in column_definitions.items():
             if col_name in AUDIT_COLUMNS:
                 continue
+            safe_column(col_name)
             final_type = to_mysql_type(col_type)
             null_constraint = "NOT NULL" if col_name in PRIMARY_KEY_COLUMNS else "NULL"
             cols.append(f"`{col_name}` {final_type} {null_constraint}")
@@ -210,10 +232,10 @@ def create_salary_table(table_name: str, column_definitions: Dict[str, str]):
 
 def add_column(table_name: str, col_name: str, col_type: str):
     """Add a new column to an existing table"""
+    safe_table(table_name)
+    safe_column(col_name)
     session = SessionLocal()
     try:
-        # Full SQL types from infer_sql_type (e.g. DECIMAL(15,2), VARCHAR(7))
-        # pass through; previously they were all silently downgraded to TEXT.
         alter_sql = f"ALTER TABLE `{table_name}` ADD COLUMN `{col_name}` {to_mysql_type(col_type)} NULL"
         session.execute(text(alter_sql))
         session.commit()
@@ -238,6 +260,7 @@ def _run_ddl(sql: str, error_message: str):
 
 def ensure_updated_at_column(table_name: str) -> bool:
     """Add `updated_at` to tables created before it existed. Returns True if added."""
+    safe_table(table_name)
     if "updated_at" in get_table_columns(table_name):
         return False
     _run_ddl(
@@ -250,6 +273,7 @@ def ensure_updated_at_column(table_name: str) -> bool:
 
 def ensure_financial_year_index(table_name: str) -> bool:
     """Index `financial_year` if the column exists and isn't indexed yet. Returns True if created."""
+    safe_table(table_name)
     if "financial_year" not in get_table_columns(table_name):
         return False
     for idx in inspect(engine).get_indexes(table_name):
@@ -264,11 +288,14 @@ def ensure_financial_year_index(table_name: str) -> bool:
 
 def drop_table(table_name: str):
     """Compensating action for a table created by a failed upload."""
+    safe_table(table_name)
     _run_ddl(f"DROP TABLE IF EXISTS `{table_name}`", f"Failed to drop {table_name}")
 
 
 def drop_column(table_name: str, col_name: str):
     """Compensating action for a column added by a failed upload."""
+    safe_table(table_name)
+    safe_column(col_name)
     _run_ddl(
         f"ALTER TABLE `{table_name}` DROP COLUMN `{col_name}`",
         f"Failed to drop {col_name} from {table_name}",
@@ -280,6 +307,7 @@ def backfill_financial_year(session, table_name: str):
 
     Runs inside the caller's transaction.
     """
+    safe_table(table_name)
     session.execute(
         text(f"""
         UPDATE `{table_name}`
@@ -420,6 +448,7 @@ def insert_salary_register(
     to neither table; it is returned in "rejected_rows", keyed by its entry in
     row_indexes (default: position in records).
     """
+    safe_table(table_name)
     if not records:
         return {"status": "success", "rows_inserted": 0, "rejected_rows": []}
     if row_indexes is None:
@@ -456,10 +485,10 @@ def insert_salary_register(
             by_columns.setdefault(tuple(cleaned_record), []).append(cleaned_record)
 
         for keys, rows in by_columns.items():
+            for k in keys:
+                safe_column(k)
             columns = ", ".join([f"`{k}`" for k in keys])
             placeholders = ", ".join([f":{k}" for k in keys])
-            # Row-alias form (MySQL 8.0.19+). VALUES(col) is deprecated in MySQL
-            # and raises a warning per row. Not supported by MariaDB.
             update_cols = [k for k in keys if k not in PRIMARY_KEY_COLUMNS]
             if update_cols:
                 update_clause = ", ".join(f"`{k}` = new.`{k}`" for k in update_cols)
@@ -507,6 +536,8 @@ __all__ = [
     "drop_column",
     "backfill_financial_year",
     "insert_salary_register",
+    "safe_table",
+    "safe_column",
     "get_existing_columns",
     "get_employee_from_master",
     "batch_upsert_employee_master",

@@ -19,6 +19,7 @@ from db_utils import (
     backfill_financial_year,
     drop_table,
     drop_column,
+    safe_table,
     ID_COLUMNS,
 )
 from db import SessionLocal
@@ -648,13 +649,17 @@ async def upload_salary_xlsx(http_response: Response, file: UploadFile = File(..
 @app.get("/salary/all/{year}")
 def get_all_salary(year: int):
     table_name = f"salaryregister{year}"
+    try:
+        safe_table(table_name)
+    except ValueError:
+        raise HTTPException(status_code=400, detail=f"Invalid year: {year}")
 
     if not table_exists(table_name):
         raise HTTPException(status_code=404, detail=f"No data for year {year}")
 
     session = SessionLocal()
     try:
-        query = text(f"SELECT * FROM {table_name}")
+        query = text(f"SELECT * FROM `{table_name}`")
         rows = session.execute(query).mappings().all()
 
         return {"year": year, "total_records": len(rows), "data": rows}

@@ -13,6 +13,7 @@ from fastapi import APIRouter, HTTPException
 from sqlalchemy import text
 
 from db import engine
+from db_utils import safe_column, safe_table
 
 router = APIRouter(prefix="/dashboard", tags=["dashboard"])
 log = logging.getLogger("ecl.dashboard")
@@ -65,8 +66,10 @@ def _year_tables(conn):
 
 def _union(tables, columns, where=""):
     """UNION ALL over the year tables; table names come from _year_tables only."""
-    cols = ", ".join(f"`{c}`" for c in columns)
-    return " UNION ALL ".join(f"SELECT {cols} FROM `{t}` {where}" for t in tables)
+    cols = ", ".join(f"`{safe_column(c)}`" for c in columns)
+    return " UNION ALL ".join(
+        f"SELECT {cols} FROM `{safe_table(t)}` {where}" for t in tables
+    )
 
 
 def _run(fn):
