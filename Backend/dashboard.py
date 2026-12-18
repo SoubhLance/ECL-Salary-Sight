@@ -11,6 +11,7 @@ import re
 
 from fastapi import APIRouter, HTTPException
 from sqlalchemy import text
+from sqlalchemy.exc import OperationalError
 
 from db import engine
 from db_utils import safe_column, safe_table
@@ -78,6 +79,8 @@ def _run(fn):
         with engine.connect() as conn:
             return fn(conn)
     except HTTPException:
+        raise
+    except OperationalError:
         raise
     except Exception:
         log.exception("dashboard query failed")

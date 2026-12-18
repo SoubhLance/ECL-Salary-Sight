@@ -1,9 +1,15 @@
-from decimal import Decimal, InvalidOperation
-from sqlalchemy import text, inspect
-from db import SessionLocal, engine
-from typing import Dict, List, Optional, Set
+import logging
 import math
 import re
+from decimal import Decimal, InvalidOperation
+from typing import Dict, List, Optional, Set
+
+from sqlalchemy import text, inspect
+from sqlalchemy.exc import OperationalError
+
+from db import SessionLocal, engine
+
+logger = logging.getLogger(__name__)
 
 _TABLE_RE = re.compile(r"^salaryregister\d{4}$")
 _COLUMN_RE = re.compile(r"^[a-z0-9_]+$")
@@ -28,6 +34,8 @@ def table_exists(table_name: str) -> bool:
     try:
         inspector = inspect(engine)
         return table_name in inspector.get_table_names()
+    except OperationalError:
+        raise
     except Exception:
         return False
 
@@ -70,6 +78,8 @@ def get_employee_from_master(person_no: str, personnel_area: str) -> Optional[Di
         if row:
             return dict(row._mapping)
         return None
+    except OperationalError:
+        raise
     except Exception:
         return None
     finally:
@@ -225,7 +235,8 @@ def create_salary_table(table_name: str, column_definitions: Dict[str, str]):
         session.commit()
     except Exception as e:
         session.rollback()
-        raise Exception(f"Failed to create table {table_name}: {str(e)}")
+        logger.exception("Failed to create table %s", table_name)
+        raise Exception(f"Failed to create table {table_name}") from e
     finally:
         session.close()
 
@@ -241,7 +252,8 @@ def add_column(table_name: str, col_name: str, col_type: str):
         session.commit()
     except Exception as e:
         session.rollback()
-        raise Exception(f"Failed to add column {col_name} to {table_name}: {str(e)}")
+        logger.exception("Failed to add column %s to %s", col_name, table_name)
+        raise Exception(f"Failed to add column {col_name} to {table_name}") from e
     finally:
         session.close()
 
@@ -253,7 +265,8 @@ def _run_ddl(sql: str, error_message: str):
         session.commit()
     except Exception as e:
         session.rollback()
-        raise Exception(f"{error_message}: {str(e)}")
+        logger.exception(error_message)
+        raise Exception(error_message) from e
     finally:
         session.close()
 
@@ -512,7 +525,8 @@ def insert_salary_register(
     except Exception as e:
         if own_session:
             session.rollback()
-        raise Exception(f"Failed to insert records: {str(e)}")
+        logger.exception("Failed to insert records into %s", table_name)
+        raise Exception("Failed to insert records") from e
     finally:
         if own_session:
             session.close()

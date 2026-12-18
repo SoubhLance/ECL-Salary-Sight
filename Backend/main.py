@@ -1,11 +1,14 @@
 from fastapi import FastAPI, HTTPException, Path, Query, Response, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
+from sqlalchemy.exc import OperationalError
 import pandas as pd
 import numpy as np
 import io
+import logging
 import os
 import re
+import uuid
 
 from db_utils import (
     insert_salary_register,
@@ -36,8 +39,26 @@ from schemas import (
 # is rejected. 0 means any bad row fails the upload.
 MAX_REJECTED_ROW_FRACTION = float(os.getenv("MAX_REJECTED_ROW_FRACTION", "0.05"))
 
+logging.basicConfig(
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    level=logging.INFO,
+)
+logger = logging.getLogger(__name__)
+
 app = FastAPI(title="ECL Salary Ingestion API")
 app.include_router(dashboard_router)
+
+
+@app.exception_handler(OperationalError)
+async def _db_error(_request, exc):
+    eid = uuid.uuid4().hex[:8]
+    logger.error("Database unavailable error_id=%s: %s", eid, exc, exc_info=True)
+    return Response(
+        status_code=503,
+        content=f'{{"detail":"Database unavailable","ref":"{eid}"}}',
+        media_type="application/json",
+    )
+
 
 app.add_middleware(
     CORSMiddleware,
@@ -301,8 +322,13 @@ async def get_employee_master_stats():
             "unique_employees": unique_count,
             "duplicates_found": dup_result,
         }
-    except Exception as e:
-        raise HTTPException(500, f"Error fetching stats: {str(e)}")
+    except OperationalError:
+        session.close()
+        raise
+    except Exception:
+        eid = uuid.uuid4().hex[:8]
+        logger.exception("employee-master/stats error_id=%s", eid)
+        raise HTTPException(500, f"Internal error (ref {eid})")
     finally:
         session.close()
 
@@ -380,8 +406,10 @@ async def upload_salary_xlsx(http_response: Response, file: UploadFile = File(..
                 "header_collisions": e.collisions,
             },
         )
-    except Exception as e:
-        raise HTTPException(400, f"Error reading Excel file: {str(e)}")
+    except Exception:
+        eid = uuid.uuid4().hex[:8]
+        logger.exception("Excel read error_id=%s", eid)
+        raise HTTPException(400, f"Could not read the uploaded file (ref {eid})")
 
     column_order = df.columns.tolist()
 
@@ -492,29 +520,41 @@ async def upload_salary_xlsx(http_response: Response, file: UploadFile = File(..
         for table_name, col in reversed(added_columns):
             try:
                 drop_column(table_name, col)
-            except Exception as e:  # keep going; report everything
-                errors.append(str(e))
+            except Exception:
+                logger.exception(
+                    "Rollback: failed to drop column %s.%s", table_name, col
+                )
+                errors.append(f"{table_name}.{col}")
         for table_name in reversed(created_tables):
             try:
                 drop_table(table_name)
-            except Exception as e:
-                errors.append(str(e))
+            except Exception:
+                logger.exception("Rollback: failed to drop table %s", table_name)
+                errors.append(table_name)
         return errors
 
     def fail(stage: str, year_int, exc: Exception):
+        eid = uuid.uuid4().hex[:8]
+        logger.exception(
+            "Upload failed stage=%s year=%s error_id=%s", stage, year_int, eid
+        )
         undo_errors = undo_schema_changes()
-        detail = {
-            "status": "failed",
-            "message": f"Upload failed during {stage} for year {year_int}; no rows were written.",
-            "error": str(exc),
-        }
-        if undo_errors:
-            detail["message"] = (
+        rollback_failed = bool(undo_errors)
+        if rollback_failed:
+            msg = (
                 f"Upload failed during {stage} for year {year_int}; no rows were written, "
-                "but some schema changes could not be reverted."
+                f"but some schema changes could not be reverted. (ref {eid})"
             )
-            detail["schema_rollback_errors"] = undo_errors
-        raise HTTPException(500, detail)
+        else:
+            msg = f"Upload failed during {stage} for year {year_int}; no rows were written. (ref {eid})"
+        raise HTTPException(
+            500,
+            {
+                "status": "failed",
+                "message": msg,
+                "rollback_failed": rollback_failed,
+            },
+        )
 
     # Phase 1: schema
     for year_int in years:
@@ -599,6 +639,10 @@ async def upload_salary_xlsx(http_response: Response, file: UploadFile = File(..
             session.rollback()
         else:
             session.commit()
+    except OperationalError:
+        session.rollback()
+        session.close()
+        raise
     except Exception as e:
         session.rollback()
         fail("row upsert", current_year, e)
@@ -679,7 +723,12 @@ def get_all_salary(
             "offset": offset,
             "data": [dict(r) for r in rows],
         }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except OperationalError:
+        session.close()
+        raise
+    except Exception:
+        eid = uuid.uuid4().hex[:8]
+        logger.exception("/salary/all error_id=%s", eid)
+        raise HTTPException(status_code=500, detail=f"Internal error (ref {eid})")
     finally:
         session.close()
