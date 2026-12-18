@@ -23,8 +23,16 @@ export async function uploadSalary(file: File) {
 /* =========================
    GET: SELECT * salary table
    ========================= */
-export async function fetchAllSalary(year: number) {
-  const response = await fetch(`${API_BASE}/salary/all/${year}`, {
+export async function fetchAllSalary(
+  year: number,
+  limit = 500,
+  offset = 0
+) {
+  const params = new URLSearchParams({
+    limit: String(limit),
+    offset: String(offset),
+  });
+  const response = await fetch(`${API_BASE}/salary/all/${year}?${params}`, {
     headers: {
       Accept: "application/json",
     },

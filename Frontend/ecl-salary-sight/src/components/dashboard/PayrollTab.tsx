@@ -54,16 +54,25 @@ const PayrollTab = () => {
   const [selectedMonth, setSelectedMonth] = useState("All");
 
   const [currentPage, setCurrentPage] = useState(1);
+  const [totalRecords, setTotalRecords] = useState(0);
+  const [serverOffset, setServerOffset] = useState(0);
+
+  const SERVER_PAGE_SIZE = 500;
 
   /* ================= FETCH DATA ================= */
   useEffect(() => {
     const loadData = async () => {
       setLoading(true);
       try {
-        const res = await fetchAllSalary(Number(selectedYear));
+        const res = await fetchAllSalary(
+          Number(selectedYear),
+          SERVER_PAGE_SIZE,
+          serverOffset
+        );
         const data = res.data || [];
 
         setRows(data);
+        setTotalRecords(res.total_records ?? 0);
 
         if (data.length > 0) {
           setColumns(Object.keys(data[0]));
@@ -81,7 +90,7 @@ const PayrollTab = () => {
     };
 
     loadData();
-  }, [selectedYear]);
+  }, [selectedYear, serverOffset]);
 
   /* ================= FILTERS ================= */
   const filteredData = useMemo(() => {
@@ -247,7 +256,8 @@ const PayrollTab = () => {
       <div className="flex items-center justify-between mb-5">
         <h2 className="text-lg font-semibold">Payroll Data</h2>
         <div className="text-sm text-muted-foreground">
-          {filteredData.length.toLocaleString()} records
+          {filteredData.length.toLocaleString()} of{" "}
+          {totalRecords.toLocaleString()} records
         </div>
       </div>
 
@@ -370,6 +380,35 @@ const PayrollTab = () => {
           </table>
         </div>
       </div>
+
+      {/* SERVER PAGINATION */}
+      {totalRecords > SERVER_PAGE_SIZE && (
+        <div className="flex items-center justify-center gap-3 mt-4 mb-2">
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={serverOffset === 0}
+            onClick={() => setServerOffset((o) => Math.max(0, o - SERVER_PAGE_SIZE))}
+          >
+            <ChevronLeft className="w-4 h-4" />
+            Previous {SERVER_PAGE_SIZE}
+          </Button>
+          <span className="text-sm text-muted-foreground">
+            Rows {serverOffset + 1}&ndash;
+            {Math.min(serverOffset + SERVER_PAGE_SIZE, totalRecords)} of{" "}
+            {totalRecords.toLocaleString()}
+          </span>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={serverOffset + SERVER_PAGE_SIZE >= totalRecords}
+            onClick={() => setServerOffset((o) => o + SERVER_PAGE_SIZE)}
+          >
+            Next {SERVER_PAGE_SIZE}
+            <ChevronRight className="w-4 h-4" />
+          </Button>
+        </div>
+      )}
 
       {/* PAGINATION */}
       <div className="flex items-center justify-between mt-4">
