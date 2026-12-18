@@ -1,4 +1,4 @@
-from fastapi import FastAPI, HTTPException, Query, Response, UploadFile, File
+from fastapi import FastAPI, HTTPException, Path, Query, Response, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
 import pandas as pd
@@ -260,7 +260,10 @@ def health():
 
 
 @app.get("/employee/{person_no}/{personnel_area}", response_model=EmployeeResponse)
-async def get_employee(person_no: str, personnel_area: str):
+async def get_employee(
+    person_no: str = Path(pattern=r"^\d{6}$"),
+    personnel_area: str = Path(pattern=r"^[A-Za-z ]{2,30}$"),
+):
     """Get employee details from employee_master"""
     employee = get_employee_from_master(person_no, personnel_area)
     if employee:
@@ -642,7 +645,7 @@ async def upload_salary_xlsx(http_response: Response, file: UploadFile = File(..
 
 @app.get("/salary/all/{year}", response_model=SalaryAllResponse)
 def get_all_salary(
-    year: int,
+    year: int = Path(ge=2000, le=2100),
     limit: int = Query(ge=1, le=500, description="Rows to return (max 500)"),
     offset: int = Query(default=0, ge=0, description="Row offset"),
 ):
