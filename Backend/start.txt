@@ -1,0 +1,2 @@
+cd D:\ECL-Salary-Sight\Backend
+D:\ECL-Salary-Sight\venv\python.exe -m uvicorn main:app --port 8000
