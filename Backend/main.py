@@ -1,4 +1,4 @@
-from fastapi import FastAPI, UploadFile, File, HTTPException, Response
+from fastapi import FastAPI, HTTPException, Query, Response, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
 import pandas as pd
@@ -24,6 +24,13 @@ from db_utils import (
 )
 from db import SessionLocal
 from dashboard import router as dashboard_router
+from schemas import (
+    EmployeeMasterStatsResponse,
+    EmployeeResponse,
+    SalaryAllResponse,
+    is_pii_column,
+    strip_pii,
+)
 
 # Maximum fraction of rows with an unparseable month_year before the whole upload
 # is rejected. 0 means any bad row fails the upload.
@@ -252,57 +259,44 @@ def health():
     return {"status": "running", "database": "MySQL"}
 
 
-@app.get("/employee/{person_no}/{personnel_area}")
+@app.get("/employee/{person_no}/{personnel_area}", response_model=EmployeeResponse)
 async def get_employee(person_no: str, personnel_area: str):
     """Get employee details from employee_master"""
     employee = get_employee_from_master(person_no, personnel_area)
     if employee:
-        return {"status": "success", "employee": employee}
+        return {"status": "success", "employee": strip_pii(employee)}
     else:
         raise HTTPException(404, f"Employee not found: {person_no} in {personnel_area}")
 
 
-@app.get("/employee-master/stats")
+@app.get("/employee-master/stats", response_model=EmployeeMasterStatsResponse)
 async def get_employee_master_stats():
-    """Get statistics about employee_master table"""
+    """Get statistics about employee_master table (counts only, no sample records)"""
     session = SessionLocal()
     try:
-        # Get total count
-        count_query = text("SELECT COUNT(*) as total FROM employee_master")
-        total = session.execute(count_query).scalar()
+        total = session.execute(text("SELECT COUNT(*) FROM employee_master")).scalar()
 
-        # Get sample records
-        sample_query = text("""
-            SELECT * FROM employee_master 
-            ORDER BY month_year DESC 
-            LIMIT 5
-        """)
-        sample_result = session.execute(sample_query)
-        sample_data = [dict(row._mapping) for row in sample_result]
+        dup_result = session.execute(
+            text(
+                "SELECT COUNT(*) FROM ("
+                "  SELECT person_no, personnel_area FROM employee_master"
+                "  GROUP BY person_no, personnel_area HAVING COUNT(*) > 1"
+                ") d"
+            )
+        ).scalar()
 
-        # Check for duplicates
-        dup_query = text("""
-            SELECT person_no, personnel_area, COUNT(*) as cnt
-            FROM employee_master
-            GROUP BY person_no, personnel_area
-            HAVING cnt > 1
-        """)
-        dup_result = session.execute(dup_query)
-        duplicate_count = len(list(dup_result))
-
-        # Get unique count
-        unique_query = text("""
-            SELECT COUNT(DISTINCT CONCAT(person_no, '-', personnel_area)) as unique_count
-            FROM employee_master
-        """)
-        unique_count = session.execute(unique_query).scalar()
+        unique_count = session.execute(
+            text(
+                "SELECT COUNT(DISTINCT CONCAT(person_no, '-', personnel_area))"
+                " FROM employee_master"
+            )
+        ).scalar()
 
         return {
             "status": "success",
             "total_employees": total,
             "unique_employees": unique_count,
-            "duplicates_found": duplicate_count,
-            "sample_records": sample_data,
+            "duplicates_found": dup_result,
         }
     except Exception as e:
         raise HTTPException(500, f"Error fetching stats: {str(e)}")
@@ -646,8 +640,12 @@ async def upload_salary_xlsx(http_response: Response, file: UploadFile = File(..
     return response
 
 
-@app.get("/salary/all/{year}")
-def get_all_salary(year: int):
+@app.get("/salary/all/{year}", response_model=SalaryAllResponse)
+def get_all_salary(
+    year: int,
+    limit: int = Query(ge=1, le=500, description="Rows to return (max 500)"),
+    offset: int = Query(default=0, ge=0, description="Row offset"),
+):
     table_name = f"salaryregister{year}"
     try:
         safe_table(table_name)
@@ -657,15 +655,28 @@ def get_all_salary(year: int):
     if not table_exists(table_name):
         raise HTTPException(status_code=404, detail=f"No data for year {year}")
 
+    safe_columns = [c for c in get_table_columns(table_name) if not is_pii_column(c)]
+    cols_sql = ", ".join(f"`{c}`" for c in safe_columns)
+
     session = SessionLocal()
     try:
-        query = text(f"SELECT * FROM `{table_name}`")
-        rows = session.execute(query).mappings().all()
-
-        return {"year": year, "total_records": len(rows), "data": rows}
-
+        total = session.execute(text(f"SELECT COUNT(*) FROM `{table_name}`")).scalar()
+        rows = (
+            session.execute(
+                text(f"SELECT {cols_sql} FROM `{table_name}` LIMIT :lim OFFSET :off"),
+                {"lim": limit, "off": offset},
+            )
+            .mappings()
+            .all()
+        )
+        return {
+            "year": year,
+            "total_records": total,
+            "limit": limit,
+            "offset": offset,
+            "data": [dict(r) for r in rows],
+        }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
-
     finally:
         session.close()
