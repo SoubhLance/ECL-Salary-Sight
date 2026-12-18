@@ -3,3 +3,18 @@ venv/
 
 #ENV
 .env
+
+# Python
+__pycache__/
+*.pyc
+*.egg-info/
+
+# IDE / editor
+.vscode/
+
+# Claude Code
+.claude/
+
+# Project artifacts
+schema_inventory.json
+scripts/audit/screenshots/
